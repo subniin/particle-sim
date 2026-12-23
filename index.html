@@ -384,7 +384,8 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VO 
     let lit = 2.8 / (1.0 + pow(ld / 0.95, 2.4)) * sh.x * sh.z * grain;
     let hot = exp(-pow(ld / 0.42, 2.0)) + 0.35 * smoothstep(1.1, 2.4, P4.w);
     let glow = (col * 0.85 + tint * 0.10) * (0.15 + 1.9 * rnd.x * rnd.x * rnd.x);
-    col = col * (mix(vec3f(1.0), ambient, min(K, 1.0)) + K * lit * tint) + K * hot * glow * 2.8;
+    let ease = 1.0 - 0.55 * u.look.x; // 흰 입자가 많은 색은 빛을 줄여야 밝은 곳의 결이 남는다
+    col = col * (mix(vec3f(1.0), ambient, min(K, 1.0)) + K * ease * lit * tint) + K * ease * hot * glow * 2.8;
   }
 
   var o: VO;
@@ -515,7 +516,7 @@ const SHAPES = [
 const BASE = { vortex: 2.5, pull: 1.0, turb: 0.7, thread: 0.42, drag: 2.0, freq: 1.0, R: 1.15, flat: 1.5, size: 0.0062 };
 const BACK = 4.5; // 되감기에 쓰는 초
 
-const S = { light: 1, bloom: 1, preset: 0, shape: 0, from: 0, mix: 1, life: 0, since: 9, side: [1, 0, 0], camTo: null, vortex: 1, pull: 1, turb: 1, size: 1, count: 300000, color: 0, flat: 0,
+const S = { light: 1, bloom: 1, preset: 0, shape: 0, from: 0, mix: 1, hole: 0, flow: 0, life: 0, since: 9, side: [1, 0, 0], camTo: null, vortex: 1, pull: 1, turb: 1, size: 1, count: 300000, color: 0, flat: 0,
   t: 0, clock: 0, paused: false, slow: false, loop: true, manual: false,
   center: [0, 0, 0], axis: [0, 1, 0], yaw: .45, pitch: 1, dist: 5.4, w: [1, 0, 0] };
 
@@ -663,7 +664,7 @@ function restart(t0 = 0) {
   const e = dev.createCommandEncoder();
   e.copyBufferToBuffer(bufs[3], 0, bufs[0], 0, S.count * 16); e.clearBuffer(bufs[1]);
   dev.queue.submit([e.finish()]);
-  S.t = 0; S.clock = 0; S.life = 0; S.since = 0; S.mix = 1;
+  S.t = 0; S.clock = 0; S.life = 0; S.since = 0; S.mix = 1; S.hole = +(S.shape === 6); S.flow = +(S.shape > 0);
   if (!S.manual) S.axis = scriptAxis(0);
   while (S.t < t0) step(1 / 60);
 }
@@ -675,7 +676,7 @@ function uniforms(dt, back, dLife = 0) {
     BASE.vortex * S.vortex, BASE.pull * S.pull, BASE.turb * S.turb, BASE.drag, dt, S.clock, BASE.freq, back,
     ...S.w, BASE.size * S.size * Math.sqrt(300000 / S.count) ** .6, c.p0, c.p1, 1 / canvas.height, BASE.thread * smooth(S.t / 4),
     ...S.side, S.life, S.from, S.shape, smooth(S.mix), dLife,
-    (S.from ? 1 - smooth(S.mix) : 0) + (S.shape ? smooth(S.mix) : 0), smooth((S.t - 19) / 12), +(S.since < 2.5), (S.from === 6 ? 1 - smooth(S.mix) : 0) + (S.shape === 6 ? smooth(S.mix) : 0),
+    smooth(S.flow), smooth((S.t - 19) / 12), +(S.since < 2.5), smooth(S.hole),
     ...c.r, S.light, ...c.up, S.bloom, ...c.f, 0], 16);
   dev.queue.writeBuffer(ubuf, 0, uni);
   return c;
@@ -686,7 +687,9 @@ function step(dt) {
   if (S.loop && !S.shape) { if (S.t >= len + BACK) S.t = 0; back = smooth((S.t - len) / 1.5); }
   if (!S.manual) { const a = scriptAxis(S.t), k = 1 - Math.exp(-dt * (S.shape || S.mix < 1 ? 1.5 : 12)); S.axis = norm(S.axis.map((v, i) => v + (a[i] - v) * k)); }
   S.side = norm(add(S.side, S.axis, -dot(S.side, S.axis))); // 축이 기울어도 모양이 홱 돌지 않게 기준 방향을 끌고 간다
-  S.mix = Math.min(1, S.mix + dt / 1.6); S.since += dt;
+  S.mix = Math.min(1, S.mix + dt / 1.6); const go = (v, on) => Math.min(1, Math.max(0, v + (on ? dt : -dt) / 1.6)); // 도중에 모양을 또 바꿔도 튀지 않고 이어진다
+  S.hole = go(S.hole, S.shape === 6); S.flow = go(S.flow, S.shape > 0);
+  S.since += dt;
   const dLife = S.shape ? dt / SHAPES[S.shape].life * (S.since < 3.5 ? 2.2 : 1) : 0; // 모양이 막 바뀌었을 때는 빨리 되살려 금방 자리 잡게
   S.life = (S.life + dLife) % 1;
   uniforms(dt, back, dLife);
@@ -721,7 +724,7 @@ function render() {
   const p = e.beginRenderPass({
     colorAttachments: [{ view: msaa.createView(), resolveTarget: hdr.createView(), loadOp: 'clear', storeOp: 'discard' }],
     depthStencilAttachment: { view: depth.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' } });
-  const hole = S.shape === 6 || (S.from === 6 && S.mix < 1);
+  const hole = S.hole > 0;
   p.setPipeline(pBg); p.setBindGroup(0, bindB); p.draw(3);
   p.setPipeline(pPoint); p.setBindGroup(0, bindR); p.draw(4, S.count * (hole ? 2 : 1)); // 블랙홀이면 반대편 상을 한 번 더
   if (hole) { p.setPipeline(pHole); p.setBindGroup(0, bindH); p.draw(4); }

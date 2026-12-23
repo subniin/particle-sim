@@ -34,8 +34,8 @@ for (const k of ['vortex', 'pull', 'turb', 'size', 'light', 'bloom']) { const [x
 // 빛 세기, 번짐을 왼쪽 끝(0)까지 끌면 꺼지고, 켠 그림과 실제로 다른지
 const look = () => c.ev(`(async()=>{S.hold=true;render();const g=new OffscreenCanvas(320,180).getContext('2d');g.drawImage(canvas,0,0,320,180);S.hold=false;return [...g.getImageData(0,0,320,180).data]})()`);
 const gap = (A, B) => A.reduce((s, v, i) => s + Math.abs(v - B[i]), 0) / A.length;
-await c.ev(`S.paused=true;S.light=S.bloom=1`); await sleep(100); const lit = await look();
-for (const k of ['bloom', 'light']) { const [x, y] = await at(k); await c.mouse('mousePressed', x, y); for (const d of [40, 80, 160]) await c.mouse('mouseMoved', x - d, y); await c.mouse('mouseReleased', x - 160, y); await sleep(80); const g = gap(lit, await look()); T(k + ' 0이면 꺼짐', (await J('S.' + k)) === 0 && g > .3, '그림 차이 ' + g.toFixed(2)); }
+await c.ev(`S.paused=true;S.light=S.bloom=1`); await sleep(100); const lit = await look(); T('멈춘 그림은 그대로', gap(lit, await look()) === 0);
+for (const k of ['bloom', 'light']) { const [x, y] = await at(k); await c.mouse('mousePressed', x, y); for (const d of [40, 80, 160]) await c.mouse('mouseMoved', x - d, y); await c.mouse('mouseReleased', x - 160, y); await sleep(80); const g = gap(lit, await look()); T(k + ' 0이면 꺼짐', (await J('S.' + k)) === 0 && g > .05, '그림 차이 ' + g.toFixed(2)); }
 await c.ev(`S.paused=false;S.light=S.bloom=1`);
 for (const [k, v] of [['count', '1000000'], ['color', '2']]) await c.ev(`(()=>{const e=document.getElementById('${k}');e.value='${v}';e.dispatchEvent(new Event('change'))})()`);
 await sleep(400); T('입자 수 100만', (await J('S.count')) === 1e6 && (await c.ev('bufs[0].size')) === 16e6); T('색', (await J('S.w'))[2] > .5);

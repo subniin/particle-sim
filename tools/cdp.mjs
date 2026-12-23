@@ -36,6 +36,6 @@ export async function open({ headed = false, w = 1920, h = 1080, file = path.joi
   };
   const shot = async (fmt = 'jpeg') => Buffer.from((await send('Page.captureScreenshot', { format: fmt, ...(fmt === 'jpeg' && { quality: 93 }) })).data, 'base64');
   const mouse = (type, x, y, o = {}) => send('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1, ...o });
-  const close = async () => { try { await send('Browser.close'); } catch {} await sleep(800); try { rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); } catch {} };
+  const close = async () => { send('Browser.close').catch(() => {}); await sleep(800); /* 응답 전에 연결이 끊길 수 있어 기다리지 않는다 */ try { rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); } catch {} };
   return { send, ev, shot, mouse, logs, close, dir };
 }
