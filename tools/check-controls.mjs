@@ -30,14 +30,20 @@ await click('pause'); a = await J('S.t'); await sleep(300); T('멈춤', a === aw
 const rate = async () => { const [t, w] = await c.ev('[S.t,performance.now()]'); await sleep(1000); const [u, v] = await c.ev('[S.t,performance.now()]'); return (u - t) / (v - w) * 1000; };
 const f = await rate(); await click('slow'); const s = await rate(); T('느리게 (1/4)', Math.abs(s / f - .25) < .06, f.toFixed(2) + ' → ' + s.toFixed(2)); await click('slow');
 await click('restart'); T('처음부터', (await J('S.t')) < .6);
-for (const k of ['vortex', 'pull', 'turb', 'size']) { const [x, y] = await at(k); const o = await J('S.' + k); await c.mouse('mousePressed', x + 35, y); await c.mouse('mouseReleased', x + 35, y); await sleep(50); const n = await J('S.' + k); T('조절 ' + k, n !== o, o + ' → ' + n); }
+for (const k of ['vortex', 'pull', 'turb', 'size', 'light', 'bloom']) { const [x, y] = await at(k); const o = await J('S.' + k); await c.mouse('mousePressed', x + 35, y); await c.mouse('mouseReleased', x + 35, y); await sleep(50); const n = await J('S.' + k); T('조절 ' + k, n !== o, o + ' → ' + n); }
+// 빛 세기, 번짐을 왼쪽 끝(0)까지 끌면 꺼지고, 켠 그림과 실제로 다른지
+const look = () => c.ev(`(async()=>{S.hold=true;render();const g=new OffscreenCanvas(320,180).getContext('2d');g.drawImage(canvas,0,0,320,180);S.hold=false;return [...g.getImageData(0,0,320,180).data]})()`);
+const gap = (A, B) => A.reduce((s, v, i) => s + Math.abs(v - B[i]), 0) / A.length;
+await c.ev(`S.paused=true;S.light=S.bloom=1`); await sleep(100); const lit = await look();
+for (const k of ['bloom', 'light']) { const [x, y] = await at(k); await c.mouse('mousePressed', x, y); for (const d of [40, 80, 160]) await c.mouse('mouseMoved', x - d, y); await c.mouse('mouseReleased', x - 160, y); await sleep(80); const g = gap(lit, await look()); T(k + ' 0이면 꺼짐', (await J('S.' + k)) === 0 && g > .3, '그림 차이 ' + g.toFixed(2)); }
+await c.ev(`S.paused=false;S.light=S.bloom=1`);
 for (const [k, v] of [['count', '1000000'], ['color', '2']]) await c.ev(`(()=>{const e=document.getElementById('${k}');e.value='${v}';e.dispatchEvent(new Event('change'))})()`);
 await sleep(400); T('입자 수 100만', (await J('S.count')) === 1e6 && (await c.ev('bufs[0].size')) === 16e6); T('색', (await J('S.w'))[2] > .5);
 await c.ev(`(()=>{const e=document.getElementById('count');e.value='300000';e.dispatchEvent(new Event('change'))})()`);
 for (let i = 0; i < 3; i++) { await c.ev(`document.getElementById('presets').children[${i}].click()`); await sleep(700); const s = await J('S'); T('프리셋 ' + (i + 1), s.preset === i && s.color === i && !s.manual && s.center.every(v => v === 0)); }
 // 모양 바꾸기: 바꾼 뒤 0.1초 동안 입자가 튀지 않는지(자리 이동 중앙값), 색은 그대로인지, 돌아오는지
 await c.ev(`window.pos=async()=>{const n=S.count,b=dev.createBuffer({size:n*16,usage:9}),e=dev.createCommandEncoder();e.copyBufferToBuffer(bufs[0],0,b,0,n*16);dev.queue.submit([e.finish()]);await b.mapAsync(1);const a=new Float32Array(b.getMappedRange()).slice();b.destroy();return a}`);
-for (const i of [1, 2, 3, 4, 5, 0]) {
+for (const i of [1, 2, 3, 4, 5, 6, 0]) {
   const mv = await c.ev(`(async()=>{S.hold=true;const c0=S.color,A=await pos();document.getElementById('shapes').children[${i}].click();for(let k=0;k<6;k++)advance(1/60);const B=await pos(),d=[];for(let j=0;j<A.length;j+=4)d.push(Math.hypot(A[j]-B[j],A[j+1]-B[j+1],A[j+2]-B[j+2]));d.sort((x,y)=>x-y);S.hold=false;return [d[d.length>>1],d[d.length*.9|0],S.shape,S.color===c0]})()`);
   await sleep(1500); T('모양 ' + i + '로 이어짐', mv[0] < .25 && mv[1] < .4 && mv[2] === i && mv[3], '0.1초 이동 중앙 ' + mv[0].toFixed(3) + ', 90% ' + mv[1].toFixed(3));
 }

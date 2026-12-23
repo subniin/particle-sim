@@ -377,8 +377,8 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VO 
   if (K > 0.0) {
     let ld = length(P4.xyz - lamp(P4.xyz));
     let sh = textureSampleLevel(vol, smp, P4.xyz / HALF * 0.5 + 0.5, 0.0);
-    let tint = vec3f(0.90, 0.97, 1.0) * u.look.x + vec3f(1.0, 0.78, 0.54) * u.look.y + vec3f(1.0, 0.62, 0.46) * u.look.z;
-    let sky = vec3f(0.62, 0.68, 0.74) * u.look.x + vec3f(0.86, 0.66, 0.52) * u.look.y + vec3f(0.74, 0.70, 0.72) * u.look.z; // 광원이 닿지 않는 곳의 은은한 빛
+    let tint = vec3f(0.90, 0.97, 1.0) * u.look.x + vec3f(1.0, 0.88, 0.76) * u.look.y + vec3f(1.0, 0.62, 0.46) * u.look.z;
+    let sky = vec3f(0.62, 0.68, 0.74) * u.look.x + vec3f(0.95, 0.84, 0.76) * u.look.y + vec3f(0.74, 0.70, 0.72) * u.look.z; // 광원이 닿지 않는 곳의 은은한 빛
     let ambient = sky * (0.45 + 0.9 * sh.w) * (0.6 + 0.4 * exp(-0.35 * sh.y));
     let grain = 0.45 + 1.1 * rnd.x * rnd.x; // 입자마다 달라서 밝은 곳에서도 결이 남는다
     let lit = 2.8 / (1.0 + pow(ld / 0.95, 2.4)) * sh.x * sh.z * grain;
