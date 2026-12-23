@@ -9,8 +9,9 @@
 html,body{margin:0;height:100%;overflow:hidden;background:#2b3338;color:#e9ecec;font:13px/1.4 "Pretendard Variable",Pretendard,"Malgun Gothic",system-ui,sans-serif}
 canvas#c{position:fixed;inset:0;width:100%;height:100%;touch-action:none;cursor:grab}
 canvas#c:active{cursor:grabbing}
-svg#g{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;transition:opacity .35s}
-svg#g.idle{opacity:0}
+svg#g{position:fixed;inset:0;width:100%;height:100%;pointer-events:none}
+#g g{transition:opacity .35s}
+#g g.idle{opacity:0}
 #g #gl{stroke:#ffb45e;stroke-width:1.5}
 #g .under{fill:none;stroke:#000a;stroke-width:4.5}
 #g .ring{fill:none;stroke:#ffb45e;stroke-width:1.5}
@@ -26,6 +27,10 @@ button:active{background:#414d54}
 button[aria-pressed=true]{background:#e9ecec;color:#14191c}
 :focus-visible{outline:2px solid #ffb45e;outline-offset:2px}
 .row>button{flex:1;padding:0 4px;white-space:nowrap}
+h2{margin:0 0 6px;font-size:12px;font-weight:500;color:#a9b4b8}
+#shapes{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:12px}
+#shapes button{padding:0 2px;white-space:nowrap}
+#hint{margin:10px 0 0;color:#a9b4b8;font-size:12px}
 label{display:grid;grid-template-columns:72px 1fr 34px;align-items:center;gap:8px;min-height:30px}
 label select{grid-column:2/4;width:100%}
 output{text-align:right;font-variant-numeric:tabular-nums;color:#a9b4b8}
@@ -38,15 +43,17 @@ input[type=range]{width:100%;accent-color:#ffb45e;margin:0}
 </style>
 </head>
 <body>
-<canvas id="c" aria-label="입자 화면. 드래그하면 시점이 돌고 휠로 확대합니다."></canvas>
+<canvas id="c" aria-label="입자 화면. 왼쪽 끌기는 시점, 오른쪽 끌기는 소용돌이 축, 휠은 확대입니다."></canvas>
 <svg id="g" aria-hidden="true">
-  <line id="gk" class="under"/><circle id="gu" class="under" r="9"/><line id="gl"/><circle id="gr" class="ring" r="9"/><circle id="gt" class="dot" r="7"/>
-  <text id="gct">중심</text><text id="gat">축</text>
-  <circle id="hc" class="hit" r="20"/><circle id="ha" class="hit" r="20"/>
+  <g id="ga" class="idle"><line id="gk" class="under"/><line id="gl"/><circle id="gt" class="dot" r="5"/></g>
+  <g id="gc"><circle id="gu" class="under" r="9"/><circle id="gr" class="ring" r="9"/><text id="gct">중심</text><circle id="hc" class="hit" r="20"/></g>
 </svg>
 <section id="panel" aria-label="조절판">
+  <h2>영상 속 모습</h2>
   <div class="row" id="presets"></div>
-  <div class="row"><button id="pause" aria-pressed="false">멈춤</button><button id="restart">처음부터</button><button id="slow" aria-pressed="false">느리게</button></div>
+  <h2>모양</h2>
+  <div id="shapes"></div>
+  <div class="row" id="play"><button id="pause" aria-pressed="false">멈춤</button><button id="restart">처음부터</button><button id="slow" aria-pressed="false">느리게</button></div>
   <div id="sliders">
     <label>소용돌이<input type="range" id="vortex" min="0" max="3" step=".05"><output></output></label>
     <label>끌어당김<input type="range" id="pull" min="0" max="3" step=".05"><output></output></label>
@@ -57,6 +64,7 @@ input[type=range]{width:100%;accent-color:#ffb45e;margin:0}
   </div>
   <div class="row"><button id="png">화면 저장</button><button id="rec" aria-pressed="false">녹화</button></div>
   <div id="foot"><span id="fps"></span><button id="hide">숨기기</button></div>
+  <p id="hint">왼쪽 끌기 시점, 오른쪽 끌기 축, 휠 확대</p>
 </section>
 <button id="show" hidden>조절판</button>
 <div id="msg" role="alert" hidden></div>
@@ -70,13 +78,16 @@ struct U {
   sim: vec4f,      // dt, 시간, 난류 주파수, 귀환(0..1)
   look: vec4f,     // 색 가중치 3개, 입자 반지름
   view: vec4f,     // proj00, proj11, 1/화면높이, 실 모으는 힘
+  side: vec4f,     // 축에 수직인 기준 방향 xyz, w = 되살림 시계(바퀴)
+  shape: vec4f,    // 이전 모양, 지금 모양, 섞임 0..1, 이번 걸음의 시계 증가
+  extra: vec4f,    // 되살림 세기 0..1, 오래 돌 때 원판이 줄어들지 않게 버티는 세기 0..1, 모양이 막 바뀌었는지
 };
 @group(0) @binding(0) var<uniform> u: U;
 
 // ---- 계산 ----
 @group(0) @binding(1) var<storage, read_write> P: array<vec4f>; // xyz, w = 부드럽게 한 속력
 @group(0) @binding(2) var<storage, read_write> V: array<vec4f>;
-@group(0) @binding(3) var<storage, read> H: array<vec4f>;       // 처음 자리 xyz, w = 색(rgba8)
+@group(0) @binding(3) var<storage, read> H: array<vec4f>;       // 처음 자리 x, z. w = 그 자리의 색, y = 흐름선의 색(rgba8)
 
 fn hash3(q: vec3i) -> vec3u {
   var v = vec3u(q) * 1664525u + 1013904223u;
@@ -109,13 +120,85 @@ fn noise(p: vec3f) -> N3 {
   return N3(v, a, b, vec3f(c.y - b.z, a.z - c.x, b.x - a.y));
 }
 
-@compute @workgroup_size(256)
-fn simulate(@builtin(global_invocation_id) id: vec3u) {
-  let n = id.x;
-  if (n >= arrayLength(&P)) { return; }
-  var p = P[n].xyz; var v = V[n].xyz;
-  let dt = u.sim.x; let R = u.center.w; let ax = u.axis.xyz;
+fn rand3(n: u32, k: i32) -> vec3f { return vec3f(hash3(vec3i(i32(n), k, 5)) & vec3u(65535u)) / 65535.0; }
+fn polar(a: f32, d: f32, z: f32) -> vec3f { return vec3f(cos(a) * d, sin(a) * d, z); }
+fn ribbon(u: f32, n: f32, w: f32) -> f32 { return (floor(u * n) + 0.5 + (fract(u * n) - 0.5) * w) / n * TAU; } // 띠와 띠 사이를 비운다
+const TAU = 6.2831853;
 
+// ---- 모양: 축을 z로 둔 좌표에서의 속도장. 1 은하, 2 토네이도, 3 말리는 고리, 4 쌍소용돌이, 5 끌개
+fn armTurn(d: f32) -> f32 { // 은하 팔이 감긴 각도 = 흐름선의 모양
+  let k = min(0.54 * u.force.x / (0.16 * max(u.force.y, 0.25)), 12.0);
+  return -(k * log(2.5 / (d + 0.3)) - 0.7 * (2.2 - d));
+}
+fn twin(i: f32) -> vec2f { let b = -0.4 * u.sim.y; return vec2f(cos(b), sin(b)) * 0.88 * i; }
+fn funnel(z: f32) -> vec2f { let k = clamp((z + 1.4) / 2.8, 0.0, 1.0); return vec2f(sin(z * 1.6 + u.sim.y * 0.7), cos(z * 1.3 + u.sim.y * 0.5)) * 0.2 * k; }
+// 끌개는 세 갈래 대칭축 (1,1,1)을 소용돌이 축에 맞춘다
+const B1 = vec3f(0.70710678, -0.70710678, 0.0); const B2 = vec3f(0.40824829, 0.40824829, -0.81649658); const B3 = vec3f(0.57735027);
+
+fn source(k: i32, uv: vec2f, rnd: vec3f) -> vec3f { // 입자가 다시 태어나는 자리. 처음 자리(uv)에 따라 이어지므로 색이 가닥으로 남는다
+  let t = u.sim.y;
+  switch k {
+    case 1: {
+      let d = 0.25 + 1.95 * uv.y; let a = fract(uv.x * 2.0) * 2.0 - 1.0;
+      return polar(floor(uv.x * 2.0) * TAU * 0.5 + a * pow(abs(a), 0.7) * 1.15 + armTurn(d) - 0.12 * t, d, (rnd.y - 0.5) * 0.08);
+    }
+    case 2: {
+      if (u.extra.z > 0.5) { // 막 바뀌었을 때는 기둥 전체에서 태어나 깔때기가 바로 선다
+        let z = -1.3 + 2.7 * rnd.y; let k = (z + 1.4) / 2.8;
+        return vec3f(funnel(z), 0.0) + polar(ribbon(uv.x, 5.0, 0.72) - 0.5 * t - 5.0 * k, (0.12 + 0.95 * k * k) * (0.72 + 0.4 * uv.y), z);
+      }
+      return polar(ribbon(uv.x, 5.0, 0.72) - 0.5 * t, 0.75 + 0.75 * uv.y, -1.4 + 0.1 * rnd.y);
+    }
+    case 3: { return polar(ribbon(uv.x, 9.0, 0.6) - 0.1 * t, 1.25 + 0.14 + 0.3 * uv.y, 0.0); }
+    case 4: {
+      let i = select(-1.0, 1.0, uv.x > 0.5); let a = ribbon(fract(uv.x * 2.0), 2.0, 0.6);
+      return vec3f(twin(i), 0.0) + polar(a - 0.4 * t, 0.45 + 0.75 * uv.y, (rnd.y - 0.5) * 0.08);
+    }
+    default: { // 끌개 위의 한 점 둘레에서, 세 갈래로 좌표를 돌려 가며
+      let g = floor(uv.x * 3.0); let c = vec3f(-1.56, -5.11, 3.8) + (vec3f(fract(uv.x * 3.0), uv.y, rnd.y) - 0.5) * vec3f(2.0, 1.2, 0.4);
+      let q = (select(select(c.zxy, c.yzx, g == 1.0), c, g == 0.0) + 2.8) / 9.0;
+      return vec3f(dot(q, B1), dot(q, B2), dot(q, B3));
+    }
+  }
+}
+fn field(k: i32, p: vec3f, uv: vec2f) -> vec3f {
+  let S = u.force.x * 0.6; let G = u.force.y;
+  let d = length(p.xy) + 1e-4; let er = p.xy / d; let et = vec2f(er.y, -er.x);
+  switch k {
+    case 1: {
+      let th = 0.05 + 0.24 * exp(-d * d * 7.0);
+      return vec3f(et * 0.9 * S * d / (d + 0.3) - er * 0.16 * G * smoothstep(0.02, 0.15, d), -3.0 * (p.z - clamp(p.z, -th, th)));
+    }
+    case 2: {
+      let q = p.xy - funnel(p.z); let e = length(q) + 1e-4; let n = q / e; let z = clamp((p.z + 1.4) / 2.8, 0.0, 1.2);
+      let R = (0.12 + 0.95 * pow(z, 2.0)) * (0.72 + 0.4 * uv.y) / sqrt(max(G, 0.15));
+      return vec3f(vec2f(n.y, -n.x) * 1.15 * S * min(e / 0.12, 1.0) / (1.0 + 0.5 * e) - n * (e - R) * 1.9, 0.62 * (0.3 + 0.47 * S) * smoothstep(2.4, 1.0, p.z));
+    }
+    case 3: {
+      let q = vec2f(d - 1.25, p.z); let e = length(q) + 1e-4;
+      let v = vec2f(q.y, -q.x) * 0.6 * S + q / e * ((0.14 + 0.3 * uv.y) / sqrt(max(G, 0.15)) - e) * 1.6;
+      return vec3f(er * v.x + et * 0.3 * S, v.y);
+    }
+    case 4: {
+      let a = p.xy - twin(1.0); let b = p.xy - twin(-1.0); let da = length(a) + 1e-4; let db = length(b) + 1e-4;
+      let wa = pow(db, 3.0) / (pow(da, 3.0) + pow(db, 3.0));
+      let fa = vec2f(a.y, -a.x) / da * 1.0 * S * da / (da + 0.12) - a / da * 0.15 * G * smoothstep(0.02, 0.15, da) + vec2f(twin(1.0).y, -twin(1.0).x) * 0.4;
+      let fb = vec2f(b.y, -b.x) / db * 1.0 * S * db / (db + 0.12) - b / db * 0.15 * G * smoothstep(0.02, 0.15, db) + vec2f(twin(-1.0).y, -twin(-1.0).x) * 0.4;
+      let th = 0.05 + 0.12 * exp(-min(da, db) * 6.0);
+      return vec3f(fa * wa + fb * (1.0 - wa), -3.0 * (p.z - clamp(p.z, -th, th)));
+    }
+    default: { // Halvorsen 끌개
+      let q = (B1 * p.x + B2 * p.y + B3 * p.z) * 9.0 - 2.8;
+      let f = -1.89 * q - 4.0 * q.yzx - 4.0 * q.zxy - q.yzx * q.yzx;
+      var w = f * 0.105 * S / 9.0;
+      w *= min(1.0, 4.0 / max(length(w), 1e-4)); // 바깥에서는 발산하므로 빠르기를 묶는다
+      return vec3f(dot(w, B1), dot(w, B2), dot(w, B3)) - p * (G - 1.0) * 0.35 * smoothstep(0.2, 0.7, length(p));
+    }
+  }
+}
+
+fn swirl(p: vec3f, v: vec3f, hm: vec3f, n1: N3, fine: vec3f) -> vec3f { // 모양 0: 영상의 소용돌이. 속도장이 아니라 힘
+  let R = u.center.w; let ax = u.axis.xyz;
   let r = p - u.center.xyz;
   let h = dot(r, ax);
   let q = r - h * ax;
@@ -125,34 +208,72 @@ fn simulate(@builtin(global_invocation_id) id: vec3u) {
   var a = u.force.x * cross(q, ax) / d * smoothstep(0.0, 0.3, d) * near;
   // 회전의 원심력은 늘 상쇄한다. 그래야 끌어당김 1에서 원판이 넓이를 지킨다
   let vt = dot(v, cross(ax, q)) / d;
-  a -= q / d * (vt * vt / max(d, 0.1)) * mix(1.04, 1.3, smoothstep(0.9, 1.4, d));
+  a -= q / d * (vt * vt / max(d, 0.1)) * mix(mix(1.04, 1.0, u.extra.y), 1.3, smoothstep(0.9, 1.4, d));
   // 끌어당김: 1보다 크면 조여들고 작으면 퍼진다. 처음 자리에 따라 매끄럽게 달라지는 궤도 반지름이 가는 테로 줄어드는 것을 막는다
-  let hm = H[n].xyz;
   let orbit = 0.30 + 0.95 * pow(0.5 + 0.5 * sin(hm.x * 2.9 + 1.0) * cos(hm.z * 2.3), 1.8);
-  a -= q / d * ((u.force.y - 1.0) * 1.4 * smoothstep(0.15, 0.8, d) + u.force.y * (d - orbit) * 0.16) * near;
+  a -= q / d * ((u.force.y - 1.0) * 1.4 * smoothstep(0.15, 0.8, d) + u.force.y * (d - orbit) * mix(0.16, 0.5, u.extra.y)) * near;
   a += q / d * 6.0 * (1.0 - smoothstep(0.0, 0.30, d)) * near; // 가운데 구멍: 한 점으로 뭉치지 않게 밀어낸다
   a -= u.axis.w * (h - clamp(h, -0.12, 0.12)) * ax * near; // 축에 수직인 얇은 원판으로 누르기
-  // 난류: 발산 없는 큰 흐름 + 잔물결
-  let t = vec3f(0.0, u.sim.y * 0.03, 0.0);
-  let n1 = noise(p * u.sim.z + t);
-  let calm = 1.0 - 0.75 * near; // 소용돌이 안쪽은 잔잔하게
-  a += u.force.z * calm * (n1.curl + 0.3 * noise(p * u.sim.z * 2.1 - t + 17.3).curl);
+  // 난류는 발산 없는 흐름이고 소용돌이 안쪽은 잔잔하게.
   // 실 모으기: 두 노이즈의 등고면이 만나는 선으로 끌어 막은 주름, 주름은 실이 되게 한다
-  let k2 = u.view.w;
-  a -= u.force.z * k2 * calm * (sin(n1.v.x * 14.0) * n1.a + sin(n1.v.y * 14.0) * n1.b);
+  let calm = 1.0 - 0.75 * near;
+  a += u.force.z * calm * (n1.curl + 0.3 * fine);
+  a -= u.force.z * u.view.w * calm * (sin(n1.v.x * 14.0) * n1.a + sin(n1.v.y * 14.0) * n1.b);
   // 바깥 울타리: 멀리 간 입자를 천천히 되돌린다
   let L = length(p * vec3f(1.0, 1.7, 1.0));
-  a -= p / max(L, 1e-4) * max(L - 2.0, 0.0) * 3.0;
+  return a - p / max(L, 1e-4) * max(L - 2.0, 0.0) * 3.0 - u.force.w * v;
+}
+fn stream(k: i32, p: vec3f, v: vec3f, uv: vec2f, n1: N3, fine: vec3f) -> vec3f { // 모양 1~5: 속도장을 따라가게 하는 힘
+  let e1 = u.side.xyz; let e3 = u.axis.xyz; let e2 = cross(e3, e1);
+  let r = p - u.center.xyz;
+  let l = vec3f(dot(r, e1), dot(r, e2), dot(r, e3));
+  let w = field(k, l, uv);
+  let c = (field(k, l + w * 0.02, uv) - w) / 0.02; // 흐름이 굽는 만큼 미리 틀어 준다. 없으면 관성 때문에 바깥으로 밀려난다
+  let a = (e1 * w.x + e2 * w.y + e3 * w.z - v) * 5.0 + e1 * c.x + e2 * c.y + e3 * c.z;
+  let L = length(r);
+  return a + u.force.z * (n1.curl + 0.5 * fine) * 0.7 - r / max(L, 1e-4) * max(L - 3.0, 0.0) * 6.0;
+}
 
-  // 귀환: 처음 자리로 부드럽게 되감기
+@compute @workgroup_size(256)
+fn simulate(@builtin(global_invocation_id) id: vec3u) {
+  let n = id.x;
+  if (n >= arrayLength(&P)) { return; }
+  var p = P[n].xyz; var v = V[n].xyz;
+  let dt = u.sim.x; let hm = vec3f(H[n].x, (rand3(n, 23).x - 0.5) * 0.006, H[n].z); let uv = clamp(hm.xz / 3.6 + 0.5, vec2f(0), vec2f(1));
+  let kA = i32(u.shape.x); let kB = i32(u.shape.y); let m = u.shape.z;
+  let t = vec3f(0.0, u.sim.y * 0.03, 0.0);
+  let n1 = noise(p * u.sim.z + t);
+  let fine = noise(p * u.sim.z * 2.1 - t + 17.3).curl;
+
+  var a = vec3f(0);
+  if (kB == 0) { a = swirl(p, v, hm, n1, fine); } else { a = stream(kB, p, v, uv, n1, fine); }
+  if (m < 1.0) { // 모양이 바뀌는 동안 두 흐름을 섞는다
+    var b = vec3f(0);
+    if (kA == 0) { b = swirl(p, v, hm, n1, fine); } else { b = stream(kA, p, v, uv, n1, fine); }
+    a = mix(b, a, m);
+  }
+  // 귀환(모양 0에서만): 처음 자리로 부드럽게 되감기
   let back = u.sim.w;
-  a = a * (1.0 - back) + (H[n].xyz - p) * back * 14.0;
-  let drag = mix(u.force.w, 6.5, back);
-  v = (v + a * dt) / (1.0 + drag * dt);
+  a = a * (1.0 - back) + (hm - p) * back * 14.0;
+  v = (v + a * dt) / (1.0 + 6.5 * back * dt);
   let sp = length(v);
   v *= min(1.0, 12.0 / max(sp, 1e-4));
   p += v * dt;
-  P[n] = vec4f(p, mix(P[n].w, sp, 1.0 - exp(-4.0 * dt)));
+  var ws = mix(P[n].w, sp, 1.0 - exp(-4.0 * dt));
+
+  // 되살림(모양 1~5): 수명이 끝난 입자는 흐름의 근원에서 다시 시작한다
+  let rnd = rand3(n, 11);
+  var reborn = kB > 0 && fract(u.side.w + rnd.x) < fract(u.side.w - u.shape.w + rnd.x);
+  if (kB == 1 || kB == 4) { // 은하와 쌍소용돌이는 중심에 닿아도 삼켜져 근원으로 돌아간다. 중심에 쌓이지 않는다
+    let e1 = u.side.xyz; let r = p - u.center.xyz; let l = vec2f(dot(r, e1), dot(r, cross(u.axis.xyz, e1)));
+    reborn = reborn || select(length(l), min(length(l - twin(1.0)), length(l - twin(-1.0))), kB == 4) < 0.07;
+  }
+  if (reborn) {
+    let q = source(kB, uv, rnd); let e1 = u.side.xyz; let e3 = u.axis.xyz; let e2 = cross(e3, e1);
+    p = u.center.xyz + e1 * q.x + e2 * q.y + e3 * q.z;
+    let w = field(kB, q, uv); v = e1 * w.x + e2 * w.y + e3 * w.z; ws = length(v);
+  }
+  P[n] = vec4f(p, ws);
   V[n] = vec4f(v, 0.0);
 }
 
@@ -171,7 +292,7 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) n: u32) -> VO {
   let hs = hash3(vec3i(i32(n), 7, 3));
   let rnd = vec3f(hs & vec3u(65535u)) / 65535.0;
   let P4 = RP[n];
-  let pic = unpack4x8unorm(bitcast<u32>(RH[n].w)).rgb;
+  let pic = mix(unpack4x8unorm(bitcast<u32>(RH[n].w)).rgb, unpack4x8unorm(bitcast<u32>(RH[n].y)).rgb, u.extra.x);
   let lum = dot(pic, vec3f(0.3, 0.55, 0.15));
   let r = P4.xyz - u.center.xyz;
   let d = length(r);
@@ -188,15 +309,18 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) n: u32) -> VO {
   let redness = (1.0 - 0.4 * smoothstep(0.7, 1.5, d)) * smoothstep(0.22, 0.75, lum * 0.9 + max(band - 0.72, 0.0) * 1.3 + (rnd.x - 0.5) * 0.2);
   var c3 = ramp4(redness * 0.8 + (rnd.z - 0.5) * 0.12, vec3f(0.075, 0.08, 0.095), vec3f(0.30, 0.035, 0.08), vec3f(0.78, 0.07, 0.15), vec3f(1.0, 0.36, 0.38));
   c3 = mix(c3, vec3f(1.0, 0.42, 0.34), step(0.94, rnd.y) * exp(-d * 0.7));
-  c3 = mix(c3, mix(vec3f(1.0, 0.46, 0.32), vec3f(1.0, 0.95, 0.88), sqrt(rnd.x)), smoothstep(0.52, 0.34, d + (rnd.z - 0.5) * 0.16));
+  let heat = min(d, mix(9.0, 2.0 - P4.w, u.extra.x)); // 중심에 가깝거나(다른 모양에서는) 빠르면 달아오른다
+  c3 = mix(c3, mix(vec3f(1.0, 0.46, 0.32), vec3f(1.0, 0.95, 0.88), sqrt(rnd.x)), smoothstep(0.52, 0.34, heat + (rnd.z - 0.5) * 0.16));
   let col = c1 * u.look.x + c2 * u.look.y + c3 * u.look.z;
 
   var o: VO;
   let clip = u.vp * vec4f(P4.xyz, 1.0);
   let corner = vec2f(f32(vi & 1u), f32(vi >> 1u)) * 2.0 - 1.0;
   var rad = u.look.w * (0.65 + 0.7 * rnd.z);
-  let px = max(rad * u.view.y / clip.w / (2.0 * u.view.z), 0.55); // 화면 픽셀 반지름
-  rad = (px + 0.5) * 2.0 * u.view.z * clip.w / u.view.y;
+  var px = max(rad * u.view.y / clip.w / (2.0 * u.view.z), 0.55); // 화면 픽셀 반지름
+  let age = fract(u.side.w + rand3(n, 11).x); // 태어나고 사라질 때는 작아진다
+  px *= mix(1.0, smoothstep(0.0, 0.05, age) * smoothstep(1.0, 0.94, age), u.extra.x);
+  rad = select(0.0, px + 0.5, px > 0.1) * 2.0 * u.view.z * clip.w / u.view.y;
   o.pos = clip + vec4f(corner * rad * u.view.xy, 0.0, 0.0);
   o.uv = corner * (px + 0.5);
   o.col = col;
@@ -240,10 +364,19 @@ const PRESETS = [
   { name: '붉은 고리', color: 2, vortex: 1, pull: 1, turb: 1, flat: 1, start: 6, len: 19, cam: [0.45, 1.0, 5.4],
     axis: [[0, 0, 1, 0], [1.2, 0, 1, 0], [2.2, -.6, .75, -.2], [3.8, -.6, .75, -.2], [5.5, .42, .84, .28], [12, .42, .84, .28], [16, .05, .85, .5], [19, .42, .84, .28], [22, 0, 1, 0]] },
 ];
+// 다른 모양: 한 바퀴 되사는 시간(초), 어울리는 시점, 축이 저절로 흔들리는 폭
+const SHAPES = [
+  { name: '소용돌이' },
+  { name: '나선 은하', life: 9, cam: [.45, .8, 5], sway: .25 },
+  { name: '토네이도', life: 5, cam: [.45, .16, 5.2], sway: .12 },
+  { name: '말리는 고리', life: 7, cam: [.45, .8, 4.6], sway: .2 },
+  { name: '쌍소용돌이', life: 7, cam: [.45, .95, 5], sway: .2 },
+  { name: '끌개', life: 14, cam: [.7, 1.2, 3.7], sway: .2 },
+];
 const BASE = { vortex: 2.5, pull: 1.0, turb: 0.7, thread: 0.42, drag: 2.0, freq: 1.0, R: 1.15, flat: 1.5, size: 0.0062 };
 const BACK = 4.5; // 되감기에 쓰는 초
 
-const S = { preset: 0, vortex: 1, pull: 1, turb: 1, size: 1, count: 300000, color: 0, flat: 0,
+const S = { preset: 0, shape: 0, from: 0, mix: 1, life: 0, since: 9, side: [1, 0, 0], camTo: null, vortex: 1, pull: 1, turb: 1, size: 1, count: 300000, color: 0, flat: 0,
   t: 0, clock: 0, paused: false, slow: false, loop: true, manual: false,
   center: [0, 0, 0], axis: [0, 1, 0], yaw: .45, pitch: 1, dist: 5.4, w: [1, 0, 0] };
 
@@ -272,11 +405,8 @@ function project(c, p) {
   const d = add(p, c.eye, -1), z = -dot(d, c.f);
   return [(.5 + .5 * c.p0 * dot(d, c.r) / z) * innerWidth, (.5 - .5 * c.p1 * dot(d, c.up) / z) * innerHeight, z];
 }
-function ray(c, x, y) {
-  const nx = (x / innerWidth * 2 - 1) / c.p0, ny = (1 - y / innerHeight * 2) / c.p1;
-  return norm(add(add(c.f.map(v => -v), c.r, nx), c.up, ny));
-}
 function scriptAxis(t) {
+  const w = SHAPES[S.shape].sway; if (w) return norm([w * Math.sin(S.clock * .35), 1, w * Math.cos(S.clock * .35)]);
   const k = PRESETS[S.preset].axis; let i = 0;
   while (i < k.length - 1 && t >= k[i + 1][0]) i++;
   const a = norm(k[i].slice(1)); if (i === k.length - 1) return a;
@@ -284,7 +414,7 @@ function scriptAxis(t) {
   return norm(a.map((v, j) => v * (1 - s) + b[j] * s));
 }
 
-// ---- 평면에 칠할 그림 (직접 그린 흰 새). 입자는 태어난 자리의 색을 끝까지 지닌다 ----
+// ---- 평면에 칠할 붓결. 입자는 처음 자리의 색을 끝까지 지녀서, 감기면 색 가닥이 된다 ----
 function paint() {
   const N = 1024, cv = new OffscreenCanvas(N, N), g = cv.getContext('2d', { willReadFrequently: true });
   let s = 7; const R = (a = 1, b = 0) => { s = (s * 16807) % 2147483647; return b + (a - b) * s / 2147483647; };
@@ -312,33 +442,18 @@ function paint() {
   plume(850, 60, 1.7, 110, 60, 220, ['#e8e4ea', '#b7a9bb', '#ffffff']);
   plume(30, 800, -.2, 150, 90, 230, ['#dfe6e8', '#90a0a6', '#ffffff']);
   plume(110, 1000, -1.0, 90, 80, 200, ['#d98aa0', '#f0dfe4', '#7f8b90']);
-  // 머리: 바깥에서 안으로 깃을 겹친다
-  const cx = 600, cy = 500;
-  for (let L = 0; L < 8; L++) for (let i = 0; i < 190; i++) {
-    const a = R(2.5, -1.9), k = 1 - L / 9.5, r = (170 + 28 * Math.sin(a * 2)) * k;
-    feather(cx + Math.cos(a) * r, cy + Math.sin(a) * r * .92, a + .35 + R(.3, -.3), R(80, 35), R(9, 3), R() < .14 ? '#c9d2d6' : R() < .2 ? '#e8edee' : '#ffffff', R(12, -12));
-  }
-  g.fillStyle = '#fbfcfc'; g.beginPath(); g.ellipse(560, 490, 175, 135, -.1, 0, 7); g.fill();
-  plume(520, 600, 1.75, 240, 85, 240, ['#ffffff', '#f3f6f6', '#cfd8da']);
-  plume(440, 610, 1.95, 150, 42, 210, ['#7fe0cc', '#49c4ab', '#d9fff6']); // 청록 목깃
-  plume(620, 640, 1.2, 200, 90, 200, ['#ffffff', '#eef1f1', '#dccfd9']);
-  // 부리
-  const b = g.createLinearGradient(250, 0, 450, 0); b.addColorStop(0, '#e2436e'); b.addColorStop(.6, '#f77f97'); b.addColorStop(1, '#ffd0c4');
-  g.fillStyle = b; g.beginPath(); g.moveTo(455, 415); g.bezierCurveTo(370, 385, 280, 415, 250, 500); g.bezierCurveTo(238, 545, 246, 600, 262, 632);
-  g.bezierCurveTo(272, 580, 300, 556, 350, 550); g.bezierCurveTo(400, 545, 440, 545, 462, 520); g.closePath(); g.fill();
-  feather(300, 540, -.12, 150, 5, '#7c1f3c', 8);
-  g.fillStyle = '#7c1f3c'; g.beginPath(); g.ellipse(395, 455, 16, 7, -.3, 0, 7); g.fill();
-  // 눈
-  g.fillStyle = '#5b6a72'; g.beginPath(); g.ellipse(512, 494, 52, 30, .1, 0, 7); g.fill();
-  g.fillStyle = '#e8b04a'; g.beginPath(); g.arc(512, 496, 25, 0, 7); g.fill();
-  g.fillStyle = '#0b0d0e'; g.beginPath(); g.arc(510, 496, 14, 0, 7); g.fill();
-  feather(442, 462, .12, 160, 13, '#39444a', -14);
+  // 가운데를 지나는 굵은 흰 붓결, 곁의 분홍과 청록
+  plume(560, 330, 1.45, 420, 190, 420, ['#ffffff', '#f3f6f6', '#ffffff', '#cfd8da']);
+  plume(640, 560, 1.3, 260, 110, 260, ['#ffffff', '#eef1f1', '#dccfd9']);
+  plume(330, 380, 1.75, 240, 62, 330, ['#e2436e', '#f77f97', '#ef5f82', '#ffd0c4']);
+  plume(445, 600, 1.9, 200, 50, 260, ['#7fe0cc', '#49c4ab', '#d9fff6']);
+  plume(800, 380, 1.5, 120, 34, 260, ['#7fe0cc', '#ffffff', '#49c4ab']);
   return g.getImageData(0, 0, N, N).data;
 }
 
 // ---- GPU ----
 let dev, ctx, fmt, ubuf, pCompute, pPoint, pBg, bufs, bindC, bindR, bindB, msaa, depth, picture;
-const uni = new Float32Array(16 + 24);
+const uni = new Float32Array(16 + 36);
 
 function fail(why) {
   $('msg').hidden = false; $('panel').hidden = true; $('g').style.display = 'none';
@@ -373,13 +488,16 @@ function seed() { // 평면에 고르게 뿌리고 그림 색을 싣는다
   for (let i = 0; i < n; i++) {
     let x = (.5 + i * .7548776662466927) % 1 + (Math.random() - .5) * jit, y = (.5 + i * .5698402909980532) % 1 + (Math.random() - .5) * jit;
     const a = Math.min(1023, Math.max(0, x * 1024 | 0)), b = Math.min(1023, Math.max(0, y * 1024 | 0)), k = (b * 1024 + a) * 4;
-    h[i*4] = (x - .5) * 3.6; h[i*4+1] = (Math.random() - .5) * .006; h[i*4+2] = (y - .5) * 3.6;
-    hu[i*4+3] = picture[k] | picture[k+1] << 8 | picture[k+2] << 16; // 알파 0: NaN 비트열을 피한다
+    h[i*4] = (x - .5) * 3.6; h[i*4+2] = (y - .5) * 3.6;
+    const rgb = k => picture[k] | picture[k+1] << 8 | picture[k+2] << 16 | 0x3f000000; // 알파 3f: NaN과 비정규 수가 되지 않는 비트열
+    hu[i*4+3] = rgb(k); hu[i*4+1] = rgb(((470 + (b >> 4)) * 1024 + a) * 4);
   }
   if (bufs) for (const b of bufs) b.destroy();
   const U = GPUBufferUsage;
-  bufs = [0, 1, 2].map(() => dev.createBuffer({ size: n * 16, usage: U.STORAGE | U.COPY_DST | U.COPY_SRC }));
+  bufs = [0, 1, 2, 3].map(() => dev.createBuffer({ size: n * 16, usage: U.STORAGE | U.COPY_DST | U.COPY_SRC }));
   dev.queue.writeBuffer(bufs[2], 0, h);
+  for (let i = 0; i < n; i++) { h[i*4+1] = (Math.random() - .5) * .006; h[i*4+3] = 0; }
+  dev.queue.writeBuffer(bufs[3], 0, h); // 시작 위치: 얇은 평면
   const bg = (p, e) => dev.createBindGroup({ layout: p.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: ubuf } }, ...e.map(([binding, buffer]) => ({ binding, resource: { buffer } }))] });
   bindC = bg(pCompute, [[1, bufs[0]], [2, bufs[1]], [3, bufs[2]]]);
   bindR = bg(pPoint, [[4, bufs[0]], [5, bufs[2]]]);
@@ -387,27 +505,34 @@ function seed() { // 평면에 고르게 뿌리고 그림 색을 싣는다
 function restart(t0 = 0) {
   if (bufs?.[0].size !== S.count * 16) seed();
   const e = dev.createCommandEncoder();
-  e.copyBufferToBuffer(bufs[2], 0, bufs[0], 0, S.count * 16); e.clearBuffer(bufs[1]);
+  e.copyBufferToBuffer(bufs[3], 0, bufs[0], 0, S.count * 16); e.clearBuffer(bufs[1]);
   dev.queue.submit([e.finish()]);
-  S.t = 0; S.clock = 0;
+  S.t = 0; S.clock = 0; S.life = 0; S.since = 0; S.mix = 1;
+  if (!S.manual) S.axis = scriptAxis(0);
   while (S.t < t0) step(1 / 60);
 }
 
-function uniforms(dt, back) {
+function uniforms(dt, back, dLife = 0) {
   const c = camera();
   uni.set(c.vp, 0);
   uni.set([...S.center, BASE.R, ...S.axis, BASE.flat * S.flat,
     BASE.vortex * S.vortex, BASE.pull * S.pull, BASE.turb * S.turb, BASE.drag, dt, S.clock, BASE.freq, back,
-    ...S.w, BASE.size * S.size * Math.sqrt(300000 / S.count) ** .6, c.p0, c.p1, 1 / canvas.height, BASE.thread * smooth(S.t / 4)], 16);
+    ...S.w, BASE.size * S.size * Math.sqrt(300000 / S.count) ** .6, c.p0, c.p1, 1 / canvas.height, BASE.thread * smooth(S.t / 4),
+    ...S.side, S.life, S.from, S.shape, smooth(S.mix), dLife,
+    (S.from ? 1 - smooth(S.mix) : 0) + (S.shape ? smooth(S.mix) : 0), smooth((S.t - 19) / 12), +(S.since < 2.5), 0], 16);
   dev.queue.writeBuffer(ubuf, 0, uni);
   return c;
 }
 function step(dt) {
   const len = PRESETS[S.preset].len;
   let back = 0;
-  if (S.loop) { if (S.t >= len + BACK) S.t = 0; back = smooth((S.t - len) / 1.5); }
-  if (!S.manual) S.axis = scriptAxis(S.t);
-  uniforms(dt, back);
+  if (S.loop && !S.shape) { if (S.t >= len + BACK) S.t = 0; back = smooth((S.t - len) / 1.5); }
+  if (!S.manual) { const a = scriptAxis(S.t), k = 1 - Math.exp(-dt * (S.shape || S.mix < 1 ? 1.5 : 12)); S.axis = norm(S.axis.map((v, i) => v + (a[i] - v) * k)); }
+  S.side = norm(add(S.side, S.axis, -dot(S.side, S.axis))); // 축이 기울어도 모양이 홱 돌지 않게 기준 방향을 끌고 간다
+  S.mix = Math.min(1, S.mix + dt / 1.6); S.since += dt;
+  const dLife = S.shape ? dt / SHAPES[S.shape].life * (S.since < 3.5 ? 2.2 : 1) : 0; // 모양이 막 바뀌었을 때는 빨리 되살려 금방 자리 잡게
+  S.life = (S.life + dLife) % 1;
+  uniforms(dt, back, dLife);
   const e = dev.createCommandEncoder(), p = e.beginComputePass();
   p.setPipeline(pCompute); p.setBindGroup(0, bindC); p.dispatchWorkgroups(Math.ceil(S.count / 256)); p.end();
   dev.queue.submit([e.finish()]);
@@ -431,6 +556,7 @@ function render() {
 }
 function advance(dt) { // dt: 실제 흐른 초
   for (let i = 0; i < 3; i++) S.w[i] += ((i === S.color) - S.w[i]) * (1 - Math.exp(-dt * 5));
+  if (S.camTo) { const k = 1 - Math.exp(-dt * 2.2); S.yaw += (S.camTo[0] - S.yaw) * k; S.pitch += (S.camTo[1] - S.pitch) * k; S.dist += (S.camTo[2] - S.dist) * k; }
   if (S.paused) return;
   const d = dt * (S.slow ? .25 : 1), n = Math.ceil(d * 60 - .1) || 1; // 한 걸음은 1/60초 안팎
   for (let i = 0; i < n; i++) step(d / n);
@@ -446,36 +572,40 @@ function frame(now) {
   fN++; if (now - fT > 500) { $('fps').textContent = Math.round(fN * 1000 / (now - fT)) + ' fps'; fT = now; fN = 0; }
 }
 
-// ---- 중심과 축 손잡이 ----
-const ARM = 1.15;
+// ---- 조작: 왼쪽 끌기 = 시점, 오른쪽 끌기 = 축, 주황 테 끌기 = 중심 ----
+const ARM = 1.3;
 function gizmo(c) {
-  const a = project(c, S.center), b = project(c, add(S.center, S.axis, ARM));
+  const a = project(c, S.center), b = project(c, add(S.center, S.axis, ARM)), z = project(c, add(S.center, S.axis, -ARM));
   const set = (id, o) => { for (const k in o) $(id).setAttribute(k, o[k]); };
-  for (const id of ['gk', 'gl']) set(id, { x1: a[0], y1: a[1], x2: b[0], y2: b[1] });
+  for (const id of ['gk', 'gl']) set(id, { x1: z[0], y1: z[1], x2: b[0], y2: b[1] });
   for (const id of ['gu', 'gr', 'hc']) set(id, { cx: a[0], cy: a[1] });
-  for (const id of ['gt', 'ha']) set(id, { cx: b[0], cy: b[1] });
-  set('gct', { x: a[0] + 14, y: a[1] + 20 }); set('gat', { x: b[0] + 13, y: b[1] - 9 });
+  set('gt', { cx: b[0], cy: b[1] }); set('gct', { x: a[0] + 14, y: a[1] + 20 });
 }
 let idle;
-function wake() { $('g').classList.remove('idle'); clearTimeout(idle); idle = setTimeout(() => $('g').classList.add('idle'), 2500); }
+function wake() { $('gc').classList.remove('idle'); clearTimeout(idle); idle = setTimeout(() => $('gc').classList.add('idle'), 2500); }
 addEventListener('pointermove', wake); addEventListener('pointerdown', wake); wake();
 
-function drag(el, start, move) {
-  el.addEventListener('pointerdown', e => { if (e.button) return; el.setPointerCapture(e.pointerId); el._d = [e.clientX, e.clientY]; start?.(e); });
-  el.addEventListener('pointermove', e => { if (!el._d) return; move(e, e.clientX - el._d[0], e.clientY - el._d[1]); el._d = [e.clientX, e.clientY]; });
-  for (const k of ['pointerup', 'pointercancel']) el.addEventListener(k, () => el._d = null);
+function drag(el, button, start, move, end) {
+  let last = null;
+  el.addEventListener('pointerdown', e => { if (e.button !== button) return; el.setPointerCapture(e.pointerId); last = [e.clientX, e.clientY]; start?.(); });
+  el.addEventListener('pointermove', e => { if (!last) return; if (!(e.buttons & (button ? 2 : 1))) return stop(); move(e.clientX - last[0], e.clientY - last[1]); last = [e.clientX, e.clientY]; });
+  const stop = () => { if (last) { last = null; end?.(); } };
+  el.addEventListener('pointerup', e => { if (e.button === button) stop(); }); el.addEventListener('pointercancel', stop);
 }
-drag(canvas, null, (e, dx, dy) => { S.yaw -= dx * .005; S.pitch = Math.min(1.55, Math.max(-1.55, S.pitch + dy * .005)); });
-canvas.addEventListener('wheel', e => { e.preventDefault(); S.dist = Math.min(14, Math.max(1.2, S.dist * Math.exp(e.deltaY * .001))); }, { passive: false });
-drag($('hc'), () => S.manual = true, (e, dx, dy) => { // 화면과 나란한 면에서 중심을 옮긴다
+drag(canvas, 0, () => S.camTo = null, (dx, dy) => { S.yaw -= dx * .005; S.pitch = Math.min(1.55, Math.max(-1.55, S.pitch + dy * .005)); });
+canvas.addEventListener('wheel', e => { e.preventDefault(); S.camTo = null; S.dist = Math.min(14, Math.max(1.2, S.dist * Math.exp(e.deltaY * .001))); }, { passive: false });
+for (const el of [canvas, $('g')]) el.addEventListener('contextmenu', e => e.preventDefault());
+// 축 끝을 화면에서 끄는 쪽으로 돌린다. 어느 시점에서도, 축이 뒤를 향해도 방향이 맞는다
+const tilt = [() => { S.manual = true; $('ga').classList.remove('idle'); }, (dx, dy) => {
+  const c = camera(), to = norm(add(c.r.map(v => v * dx), c.up, -dy)), a = S.axis; // 끄는 쪽 = 화면에 놓인 3D 방향
+  let t = add(to, a, -dot(a, to)); if (Math.hypot(...t) < .01) t = c.f.map(v => -v); // 정반대면 뒤편으로 넘긴다
+  t = norm(t); const w = Math.min(Math.hypot(dx, dy) * .007, Math.acos(Math.min(1, Math.max(-1, dot(a, to)))));
+  S.axis = norm(add(a.map(v => v * Math.cos(w)), t, Math.sin(w)));
+}, () => $('ga').classList.add('idle')];
+drag(canvas, 2, ...tilt); drag($('hc'), 2, ...tilt);
+drag($('hc'), 0, null, (dx, dy) => { // 화면과 나란한 면에서 중심을 옮긴다
   const c = camera(), k = 2 * project(c, S.center)[2] / c.p1 / innerHeight;
   S.center = add(add(S.center, c.r, dx * k), c.up, -dy * k).map(v => Math.min(2.5, Math.max(-2.5, v)));
-});
-let side = 1, missed = false; // 축 끝은 중심을 둘러싼 공 위를 구른다. 공 가장자리를 넘으면 뒤편으로 간다
-drag($('ha'), () => { S.manual = true; missed = false; const c = camera(); side = dot(S.axis, add(c.eye, S.center, -1)) >= 0 ? 1 : -1; }, e => {
-  const c = camera(), d = ray(c, e.clientX, e.clientY), o = add(c.eye, S.center, -1), b = dot(o, d), q = b * b - dot(o, o) + ARM * ARM;
-  if (q < 0) missed = true; else if (missed) { missed = false; side = -side; }
-  S.axis = norm(add(o, d, -b - side * Math.sqrt(Math.max(q, 0))));
 });
 
 // ---- 조절판 ----
@@ -485,11 +615,18 @@ function sync() {
   $('count').value = S.count; $('color').value = S.color;
   $('pause').textContent = S.paused ? '계속' : '멈춤';
   $('pause').setAttribute('aria-pressed', S.paused); $('slow').setAttribute('aria-pressed', S.slow);
-  [...$('presets').children].forEach((b, i) => b.setAttribute('aria-pressed', i === S.preset));
+  [...$('presets').children].forEach((b, i) => b.setAttribute('aria-pressed', i === S.preset && !S.shape));
+  [...$('shapes').children].forEach((b, i) => b.setAttribute('aria-pressed', i === S.shape));
+}
+function setShape(i) { // 입자는 그대로 두고 흐름만 갈아탄다
+  if (i === S.shape) return;
+  S.from = S.shape; S.shape = i; S.mix = 0; S.since = 0; S.paused = false; S.flat = 0;
+  if (!i) S.t = 4;
+  S.camTo = SHAPES[i].cam || PRESETS[S.preset].cam; sync();
 }
 function usePreset(i) {
   const p = PRESETS[i];
-  Object.assign(S, { preset: i, vortex: p.vortex, pull: p.pull, turb: p.turb, flat: p.flat, size: 1, color: p.color, manual: false, paused: false,
+  Object.assign(S, { preset: i, shape: 0, from: 0, camTo: null, vortex: p.vortex, pull: p.pull, turb: p.turb, flat: p.flat, size: 1, color: p.color, manual: false, paused: false,
     center: [0, 0, 0], yaw: p.cam[0], pitch: p.cam[1], dist: p.cam[2] });
   restart(p.start); sync();
 }
@@ -497,8 +634,9 @@ PRESETS.forEach((p, i) => {
   const b = document.createElement('button'); b.textContent = p.name; b.onclick = () => usePreset(i); $('presets').append(b);
   $('color').add(new Option(['흰색·분홍·청록', '크림·구리', '검정·빨강'][i], i));
 });
+SHAPES.forEach((p, i) => { const b = document.createElement('button'); b.textContent = p.name; b.onclick = () => setShape(i); $('shapes').append(b); });
 for (const k of SL) $(k).oninput = e => { S[k] = +e.target.value; sync(); };
-$('count').onchange = e => { S.count = +e.target.value; restart(PRESETS[S.preset].start); };
+$('count').onchange = e => { S.count = +e.target.value; restart(S.shape ? 2 : PRESETS[S.preset].start); };
 $('color').onchange = e => S.color = +e.target.value;
 $('pause').onclick = () => { S.paused = !S.paused; sync(); };
 $('slow').onclick = () => { S.slow = !S.slow; sync(); };
