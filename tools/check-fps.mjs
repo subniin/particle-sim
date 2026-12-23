@@ -2,6 +2,7 @@
 import { open } from './cdp.mjs';
 const c = await open({ headed: true });
 await c.send('Emulation.setDeviceMetricsOverride', { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false });
+await c.ev(`wake=()=>{};clearTimeout(idle);document.getElementById('g').classList.remove('idle')`); // 손잡이와 조절판이 보이는 채로 잰다
 for (const [pr, sec] of [[0, 45], [1, 45], [2, 45]]) {
   await c.ev(`usePreset(${pr})`);
   console.log('프리셋', pr + 1, JSON.stringify(await c.ev(`new Promise(r=>{const d=[];let l=0,s=0;const f=t=>{if(!s)s=t;if(l)d.push(t-l);l=t;if(t-s<${sec}e3)return requestAnimationFrame(f);d.sort((a,b)=>a-b);

@@ -9,12 +9,13 @@
 html,body{margin:0;height:100%;overflow:hidden;background:#2b3338;color:#e9ecec;font:13px/1.4 "Pretendard Variable",Pretendard,"Malgun Gothic",system-ui,sans-serif}
 canvas#c{position:fixed;inset:0;width:100%;height:100%;touch-action:none;cursor:grab}
 canvas#c:active{cursor:grabbing}
-svg#g{filter:drop-shadow(0 0 1px #000) drop-shadow(0 0 2px #000);position:fixed;inset:0;width:100%;height:100%;pointer-events:none;transition:opacity .35s}
+svg#g{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;transition:opacity .35s}
 svg#g.idle{opacity:0}
-#g line{stroke:#ffb45e;stroke-width:1.5}
+#g #gl{stroke:#ffb45e;stroke-width:1.5}
+#g .under{fill:none;stroke:#000a;stroke-width:4.5}
 #g .ring{fill:none;stroke:#ffb45e;stroke-width:1.5}
 #g .hit{fill:transparent;pointer-events:all;cursor:move;touch-action:none}
-#g .dot{fill:#ffb45e}
+#g .dot{fill:#ffb45e;stroke:#000a;stroke-width:1.5}
 #g text{fill:#fff;font-size:12px;paint-order:stroke;stroke:#0009;stroke-width:3px}
 #panel{position:fixed;right:16px;bottom:16px;width:248px;max-height:calc(100% - 32px);overflow:auto;padding:14px;background:#14191ce6;border-radius:10px}
 #panel[hidden],#show[hidden],#msg[hidden]{display:none}
@@ -39,7 +40,7 @@ input[type=range]{width:100%;accent-color:#ffb45e;margin:0}
 <body>
 <canvas id="c" aria-label="입자 화면. 드래그하면 시점이 돌고 휠로 확대합니다."></canvas>
 <svg id="g" aria-hidden="true">
-  <line id="gl"/><circle id="gr" class="ring" r="9"/><circle id="gt" class="dot" r="7"/>
+  <line id="gk" class="under"/><circle id="gu" class="under" r="9"/><line id="gl"/><circle id="gr" class="ring" r="9"/><circle id="gt" class="dot" r="7"/>
   <text id="gct">중심</text><text id="gat">축</text>
   <circle id="hc" class="hit" r="20"/><circle id="ha" class="hit" r="20"/>
 </svg>
@@ -232,12 +233,12 @@ const canvas = $('c');
 
 // 축은 [초, x, y, z] 열쇠값. 손대기 전까지는 이 대본대로 기운다.
 const PRESETS = [
-  { name: '깃털', color: 0, vortex: 1, pull: 1, turb: 1, flat: 0, start: 0, len: 11, cam: [0.45, 1.0, 5.4],
-    axis: [[0, 0, 1, 0], [5, 0, 1, 0], [7.5, .35, .85, .3], [11, .1, .85, .45], [14, 0, 1, 0]] },
-  { name: '구리 막', color: 1, vortex: 1, pull: 1, turb: 1, flat: 0, start: 2.2, len: 14, cam: [0.45, 1.0, 5.4],
-    axis: [[0, 0, 1, 0], [1.5, 0, 1, 0], [2.4, -.85, .5, -.2], [9, -.9, .1, .4], [13, -.4, .3, .85], [17, 0, 1, 0]] },
+  { name: '깃털', color: 0, vortex: 1, pull: 1, turb: 1, flat: 0, start: 0, len: 9, cam: [0.45, 1.0, 5.4],
+    axis: [[0, 0, 1, 0], [5, 0, 1, 0], [7.5, .35, .85, .3], [9, .25, .85, .4], [12, 0, 1, 0]] },
+  { name: '구리 막', color: 1, vortex: 1, pull: 1, turb: 1, flat: 0, start: 2.2, len: 9, cam: [0.45, 1.0, 5.4],
+    axis: [[0, 0, 1, 0], [1.5, 0, 1, 0], [2.4, -.85, .5, -.2], [9, -.9, .1, .4], [12, 0, 1, 0]] },
   { name: '붉은 고리', color: 2, vortex: 1, pull: 1, turb: 1, flat: 1, start: 6, len: 19, cam: [0.45, 1.0, 5.4],
-    axis: [[0, 0, 1, 0], [1.2, 0, 1, 0], [2.2, -.6, .75, -.2], [3.8, -.6, .75, -.2], [5.5, .2, .85, .45], [12, .2, .85, .45], [16, .4, .8, .3], [19, .15, .85, .5], [22, 0, 1, 0]] },
+    axis: [[0, 0, 1, 0], [1.2, 0, 1, 0], [2.2, -.6, .75, -.2], [3.8, -.6, .75, -.2], [5.5, .42, .84, .28], [12, .42, .84, .28], [16, .05, .85, .5], [19, .42, .84, .28], [22, 0, 1, 0]] },
 ];
 const BASE = { vortex: 2.5, pull: 1.0, turb: 0.7, thread: 0.42, drag: 2.0, freq: 1.0, R: 1.15, flat: 1.5, size: 0.0062 };
 const BACK = 4.5; // 되감기에 쓰는 초
@@ -450,8 +451,8 @@ const ARM = 1.15;
 function gizmo(c) {
   const a = project(c, S.center), b = project(c, add(S.center, S.axis, ARM));
   const set = (id, o) => { for (const k in o) $(id).setAttribute(k, o[k]); };
-  set('gl', { x1: a[0], y1: a[1], x2: b[0], y2: b[1] });
-  for (const id of ['gr', 'hc']) set(id, { cx: a[0], cy: a[1] });
+  for (const id of ['gk', 'gl']) set(id, { x1: a[0], y1: a[1], x2: b[0], y2: b[1] });
+  for (const id of ['gu', 'gr', 'hc']) set(id, { cx: a[0], cy: a[1] });
   for (const id of ['gt', 'ha']) set(id, { cx: b[0], cy: b[1] });
   set('gct', { x: a[0] + 14, y: a[1] + 20 }); set('gat', { x: b[0] + 13, y: b[1] - 9 });
 }
