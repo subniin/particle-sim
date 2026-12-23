@@ -1,0 +1,531 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>소용돌이 입자 시뮬레이터</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden;background:#2b3338;color:#e9ecec;font:13px/1.4 "Pretendard Variable",Pretendard,"Malgun Gothic",system-ui,sans-serif}
+canvas#c{position:fixed;inset:0;width:100%;height:100%;touch-action:none;cursor:grab}
+canvas#c:active{cursor:grabbing}
+svg#g{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;transition:opacity .35s}
+svg#g.idle{opacity:0}
+#g line{stroke:#ffb45e;stroke-width:1.5}
+#g .ring{fill:none;stroke:#ffb45e;stroke-width:1.5}
+#g .hit{fill:transparent;pointer-events:all;cursor:move;touch-action:none}
+#g .dot{fill:#ffb45e}
+#g text{fill:#fff;font-size:12px;paint-order:stroke;stroke:#0009;stroke-width:3px}
+#panel{position:fixed;right:16px;bottom:16px;width:248px;max-height:calc(100% - 32px);overflow:auto;padding:14px;background:#14191ce6;border-radius:10px}
+#panel[hidden],#show[hidden],#msg[hidden]{display:none}
+.row{display:flex;gap:6px;margin-bottom:8px}
+button,select{font:inherit;color:inherit;background:#2a3237;border:0;border-radius:6px;min-height:32px;padding:0 10px;cursor:pointer}
+button:hover,select:hover{background:#364046}
+button:active{background:#414d54}
+button[aria-pressed=true]{background:#e9ecec;color:#14191c}
+:focus-visible{outline:2px solid #ffb45e;outline-offset:2px}
+.row>button{flex:1;padding:0 4px;white-space:nowrap}
+label{display:grid;grid-template-columns:72px 1fr 34px;align-items:center;gap:8px;min-height:30px}
+label select{grid-column:2/4;width:100%}
+output{text-align:right;font-variant-numeric:tabular-nums;color:#a9b4b8}
+input[type=range]{width:100%;accent-color:#ffb45e;margin:0}
+#sliders{margin:12px 0}
+#foot{display:flex;justify-content:space-between;align-items:center;color:#a9b4b8;font-variant-numeric:tabular-nums}
+#show{position:fixed;right:16px;bottom:16px;background:#14191ccc}
+#msg{position:fixed;inset:0;display:grid;place-content:center;justify-items:center;text-align:center;padding:24px;background:#1b2225;font-size:16px;white-space:pre-line}
+#msg b{font-size:22px;margin-bottom:10px}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="입자 화면. 드래그하면 시점이 돌고 휠로 확대합니다."></canvas>
+<svg id="g" aria-hidden="true">
+  <line id="gl"/><circle id="gr" class="ring" r="9"/><circle id="gt" class="dot" r="7"/>
+  <text id="gct">중심</text><text id="gat">축</text>
+  <circle id="hc" class="hit" r="20"/><circle id="ha" class="hit" r="20"/>
+</svg>
+<section id="panel" aria-label="조절판">
+  <div class="row" id="presets"></div>
+  <div class="row"><button id="pause" aria-pressed="false">멈춤</button><button id="restart">처음부터</button><button id="slow" aria-pressed="false">느리게</button></div>
+  <div id="sliders">
+    <label>소용돌이<input type="range" id="vortex" min="0" max="3" step=".05"><output></output></label>
+    <label>끌어당김<input type="range" id="pull" min="0" max="3" step=".05"><output></output></label>
+    <label>난류<input type="range" id="turb" min="0" max="3" step=".05"><output></output></label>
+    <label>입자 크기<input type="range" id="size" min=".4" max="3" step=".05"><output></output></label>
+    <label>입자 수<select id="count"><option value="300000">30만 (기본)</option><option value="600000">60만</option><option value="1000000">100만</option><option value="2000000">200만</option></select></label>
+    <label>색<select id="color"></select></label>
+  </div>
+  <div class="row"><button id="png">화면 저장</button><button id="rec" aria-pressed="false">녹화</button></div>
+  <div id="foot"><span id="fps"></span><button id="hide">숨기기</button></div>
+</section>
+<button id="show" hidden>조절판</button>
+<div id="msg" role="alert" hidden></div>
+
+<script type="x-wgsl" id="wgsl">
+struct U {
+  vp: mat4x4f,
+  center: vec4f,   // xyz, w = 소용돌이 반경
+  axis: vec4f,     // xyz, w = 축 방향 납작함
+  force: vec4f,    // 소용돌이, 끌어당김, 난류, 감쇠
+  sim: vec4f,      // dt, 시간, 난류 주파수, 귀환(0..1)
+  look: vec4f,     // 색 가중치 3개, 입자 반지름
+  view: vec4f,     // proj00, proj11, 1/화면높이, 실 모으는 힘
+};
+@group(0) @binding(0) var<uniform> u: U;
+
+// ---- 계산 ----
+@group(0) @binding(1) var<storage, read_write> P: array<vec4f>; // xyz, w = 부드럽게 한 속력
+@group(0) @binding(2) var<storage, read_write> V: array<vec4f>;
+@group(0) @binding(3) var<storage, read> H: array<vec4f>;       // 처음 자리 xyz, w = 색(rgba8)
+
+fn hash3(q: vec3i) -> vec3u {
+  var v = vec3u(q) * 1664525u + 1013904223u;
+  v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+  v ^= v >> vec3u(16u);
+  v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+  return v;
+}
+fn grad(h: u32) -> vec3f { return vec3f(vec3u(h, h >> 10u, h >> 20u) & vec3u(1023u)) / 511.5 - 1.0; }
+
+struct N3 { v: vec2f, a: vec3f, b: vec3f, curl: vec3f };
+// 그래디언트 노이즈 3장: 두 장의 값과 기울기, 세 장을 벡터 퍼텐셜로 본 회전(발산 없음)
+fn noise(p: vec3f) -> N3 {
+  let i = floor(p); let f = p - i;
+  let s = f*f*f*(f*(f*6.0-15.0)+10.0);
+  let ds = 30.0*f*f*(f*(f-2.0)+1.0);
+  var v = vec2f(0); var a = vec3f(0); var b = vec3f(0); var c = vec3f(0);
+  for (var k = 0u; k < 8u; k++) {
+    let o = vec3f(f32(k & 1u), f32((k >> 1u) & 1u), f32(k >> 2u));
+    let w = mix(1.0 - s, s, o);
+    let dw = ds * (o * 2.0 - 1.0) * vec3f(w.y*w.z, w.x*w.z, w.x*w.y);
+    let ww = w.x*w.y*w.z;
+    let h = hash3(vec3i(i + o)); let d = f - o;
+    let g0 = grad(h.x); let g1 = grad(h.y); let g2 = grad(h.z);
+    v += ww * vec2f(dot(g0, d), dot(g1, d));
+    a += dw * dot(g0, d) + ww * g0;
+    b += dw * dot(g1, d) + ww * g1;
+    c += dw * dot(g2, d) + ww * g2;
+  }
+  return N3(v, a, b, vec3f(c.y - b.z, a.z - c.x, b.x - a.y));
+}
+
+@compute @workgroup_size(256)
+fn simulate(@builtin(global_invocation_id) id: vec3u) {
+  let n = id.x;
+  if (n >= arrayLength(&P)) { return; }
+  var p = P[n].xyz; var v = V[n].xyz;
+  let dt = u.sim.x; let R = u.center.w; let ax = u.axis.xyz;
+
+  let r = p - u.center.xyz;
+  let h = dot(r, ax);
+  let q = r - h * ax;
+  let d = length(q) + 1e-4;
+  let near = 1.0 / (1.0 + pow(length(r) / R, 4.0));
+  // 소용돌이: 축 둘레로 미는 힘, R 밖에서 약해진다
+  var a = u.force.x * cross(q, ax) / d * smoothstep(0.0, 0.3, d) * near;
+  // 회전의 원심력은 늘 상쇄한다. 그래야 끌어당김 1에서 원판이 넓이를 지킨다
+  let vt = dot(v, cross(ax, q)) / d;
+  a -= q / d * (vt * vt / max(d, 0.1)) * mix(1.04, 1.3, smoothstep(0.9, 1.4, d));
+  // 끌어당김: 1보다 크면 조여들고 작으면 퍼진다. 처음 자리에 따라 매끄럽게 달라지는 궤도 반지름이 가는 테로 줄어드는 것을 막는다
+  let hm = H[n].xyz;
+  let orbit = 0.30 + 0.95 * pow(0.5 + 0.5 * sin(hm.x * 2.9 + 1.0) * cos(hm.z * 2.3), 1.8);
+  a -= q / d * ((u.force.y - 1.0) * 1.4 * smoothstep(0.15, 0.8, d) + u.force.y * (d - orbit) * 0.16) * near;
+  a += q / d * 6.0 * (1.0 - smoothstep(0.0, 0.30, d)) * near; // 가운데 구멍: 한 점으로 뭉치지 않게 밀어낸다
+  a -= u.axis.w * (h - clamp(h, -0.12, 0.12)) * ax * near; // 축에 수직인 얇은 원판으로 누르기
+  // 난류: 발산 없는 큰 흐름 + 잔물결
+  let t = vec3f(0.0, u.sim.y * 0.03, 0.0);
+  let n1 = noise(p * u.sim.z + t);
+  let calm = 1.0 - 0.75 * near; // 소용돌이 안쪽은 잔잔하게
+  a += u.force.z * calm * (n1.curl + 0.3 * noise(p * u.sim.z * 2.1 - t + 17.3).curl);
+  // 실 모으기: 두 노이즈의 등고면이 만나는 선으로 끌어 막은 주름, 주름은 실이 되게 한다
+  let k2 = u.view.w;
+  a -= u.force.z * k2 * calm * (sin(n1.v.x * 14.0) * n1.a + sin(n1.v.y * 14.0) * n1.b);
+  // 바깥 울타리: 멀리 간 입자를 천천히 되돌린다
+  let L = length(p * vec3f(1.0, 1.7, 1.0));
+  a -= p / max(L, 1e-4) * max(L - 2.0, 0.0) * 3.0;
+
+  // 귀환: 처음 자리로 부드럽게 되감기
+  let back = u.sim.w;
+  a = a * (1.0 - back) + (H[n].xyz - p) * back * 14.0;
+  let drag = mix(u.force.w, 6.5, back);
+  v = (v + a * dt) / (1.0 + drag * dt);
+  let sp = length(v);
+  v *= min(1.0, 12.0 / max(sp, 1e-4));
+  p += v * dt;
+  P[n] = vec4f(p, mix(P[n].w, sp, 1.0 - exp(-4.0 * dt)));
+  V[n] = vec4f(v, 0.0);
+}
+
+// ---- 그리기 ----
+@group(0) @binding(4) var<storage, read> RP: array<vec4f>;
+@group(0) @binding(5) var<storage, read> RH: array<vec4f>;
+struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) @interpolate(flat) col: vec3f, @location(2) @interpolate(flat) px: f32 };
+
+fn ramp4(t: f32, a: vec3f, b: vec3f, c: vec3f, d: vec3f) -> vec3f {
+  let x = clamp(t, 0.0, 1.0) * 3.0;
+  return mix(mix(a, b, clamp(x, 0.0, 1.0)), mix(c, d, clamp(x - 2.0, 0.0, 1.0)), clamp(x - 1.0, 0.0, 1.0));
+}
+
+@vertex
+fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) n: u32) -> VO {
+  let hs = hash3(vec3i(i32(n), 7, 3));
+  let rnd = vec3f(hs & vec3u(65535u)) / 65535.0;
+  let P4 = RP[n];
+  let pic = unpack4x8unorm(bitcast<u32>(RH[n].w)).rgb;
+  let lum = dot(pic, vec3f(0.3, 0.55, 0.15));
+  let r = P4.xyz - u.center.xyz;
+  let d = length(r);
+
+  // 1 깃털: 그림 색 그대로, 어두운 곳에 드문 밝은 알갱이
+  let c1 = pic * (0.7 + 0.6 * rnd.x) + (smoothstep(0.6, 1.0, rnd.z) * 0.10 + smoothstep(0.93, 1.0, rnd.y) * 0.5) * vec3f(0.92, 1.0, 1.02) * (1.0 - lum);
+  // 2 구리: 밝기를 적갈색 → 구리 → 크림 → 흰색으로
+  let red = clamp((pic.r - pic.b) * 1.6, 0.0, 1.0);
+  let hm = RH[n].xyz;
+  let band = 0.5 + 0.5 * sin(hm.x * 2.3 + 1.7 * sin(hm.z * 2.0 + 0.6)); // 어두운 바탕에도 결을 준다
+  let c2 = ramp4(0.24 + band * 0.44 + lum * 0.55 - 0.16 * smoothstep(0.9, 1.9, d) + (rnd.x - 0.5) * 0.36 - red * 0.15,
+    vec3f(0.33, 0.11, 0.10), vec3f(0.76, 0.42, 0.31), vec3f(0.97, 0.84, 0.68), vec3f(1.0, 0.97, 0.96));
+  // 3 고리: 검정과 빨강, 중심에 가까울수록 달아오른다
+  let redness = (1.0 - 0.4 * smoothstep(0.7, 1.5, d)) * smoothstep(0.22, 0.75, lum * 0.9 + max(band - 0.72, 0.0) * 1.3 + (rnd.x - 0.5) * 0.2);
+  var c3 = ramp4(redness * 0.8 + (rnd.z - 0.5) * 0.12, vec3f(0.075, 0.08, 0.095), vec3f(0.30, 0.035, 0.08), vec3f(0.78, 0.07, 0.15), vec3f(1.0, 0.36, 0.38));
+  c3 = mix(c3, vec3f(1.0, 0.42, 0.34), step(0.94, rnd.y) * exp(-d * 0.7));
+  c3 = mix(c3, mix(vec3f(1.0, 0.46, 0.32), vec3f(1.0, 0.95, 0.88), sqrt(rnd.x)), smoothstep(0.52, 0.34, d + (rnd.z - 0.5) * 0.16));
+  let col = c1 * u.look.x + c2 * u.look.y + c3 * u.look.z;
+
+  var o: VO;
+  let clip = u.vp * vec4f(P4.xyz, 1.0);
+  let corner = vec2f(f32(vi & 1u), f32(vi >> 1u)) * 2.0 - 1.0;
+  var rad = u.look.w * (0.65 + 0.7 * rnd.z);
+  let px = max(rad * u.view.y / clip.w / (2.0 * u.view.z), 0.55); // 화면 픽셀 반지름
+  rad = (px + 0.5) * 2.0 * u.view.z * clip.w / u.view.y;
+  o.pos = clip + vec4f(corner * rad * u.view.xy, 0.0, 0.0);
+  o.uv = corner * (px + 0.5);
+  o.col = col;
+  o.px = px;
+  return o;
+}
+@fragment
+fn fs(i: VO) -> @location(0) vec4f {
+  let l = length(i.uv);
+  let shade = 1.0 - 0.35 * smoothstep(2.0, 5.0, i.px) * (l / i.px) * (l / i.px); // 가까이서는 구슬처럼
+  return vec4f(i.col * shade, clamp(i.px + 0.5 - l, 0.0, 1.0));
+}
+
+@vertex
+fn bgv(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  return vec4f(vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, 1.0, 1.0);
+}
+@fragment
+fn bgf(@builtin(position) p: vec4f) -> @location(0) vec4f {
+  let y = p.y * u.view.z; let x = p.x * u.view.z * u.view.x / u.view.y;
+  let s = smoothstep(0.0, 1.0, y * 0.75 + x * 0.25);
+  let dark = mix(vec3f(0.20, 0.215, 0.22), vec3f(0.34, 0.42, 0.44), s);
+  let blue = mix(vec3f(0.18, 0.195, 0.205), vec3f(0.28, 0.37, 0.42), s);
+  let light = mix(vec3f(0.60, 0.66, 0.65), vec3f(0.74, 0.79, 0.81), s);
+  let dith = (fract(52.9829189 * fract(dot(p.xy, vec2f(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+  return vec4f(dark * u.look.x + blue * u.look.y + light * u.look.z + dith, 1.0);
+}
+</script>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const canvas = $('c');
+
+// 축은 [초, x, y, z] 열쇠값. 손대기 전까지는 이 대본대로 기운다.
+const PRESETS = [
+  { name: '깃털', color: 0, vortex: 1, pull: 1, turb: 1, flat: 0, start: 0, len: 11, cam: [0.45, 1.0, 5.4],
+    axis: [[0, 0, 1, 0], [5, 0, 1, 0], [7.5, .35, .85, .3], [11, .1, .85, .45], [14, 0, 1, 0]] },
+  { name: '구리 막', color: 1, vortex: 1, pull: 1, turb: 1, flat: 0, start: 2.2, len: 14, cam: [0.45, 1.0, 5.4],
+    axis: [[0, 0, 1, 0], [1.5, 0, 1, 0], [2.4, -.85, .5, -.2], [9, -.9, .1, .4], [13, -.4, .3, .85], [17, 0, 1, 0]] },
+  { name: '붉은 고리', color: 2, vortex: 1, pull: 1, turb: 1, flat: 1, start: 6, len: 19, cam: [0.45, 1.0, 5.4],
+    axis: [[0, 0, 1, 0], [1.2, 0, 1, 0], [2.2, -.6, .75, -.2], [3.8, -.6, .75, -.2], [5.5, .2, .85, .45], [12, .2, .85, .45], [16, .4, .8, .3], [19, .15, .85, .5], [22, 0, 1, 0]] },
+];
+const BASE = { vortex: 2.5, pull: 1.0, turb: 0.7, thread: 0.42, drag: 2.0, freq: 1.0, R: 1.15, flat: 1.5, size: 0.0062 };
+const BACK = 4.5; // 되감기에 쓰는 초
+
+const S = { preset: 0, vortex: 1, pull: 1, turb: 1, size: 1, count: 300000, color: 0, flat: 0,
+  t: 0, clock: 0, paused: false, slow: false, loop: true, manual: false,
+  center: [0, 0, 0], axis: [0, 1, 0], yaw: .45, pitch: 1, dist: 5.4, w: [1, 0, 0] };
+
+// ---- 벡터 ----
+const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const add = (a, b, k = 1) => [a[0]+b[0]*k, a[1]+b[1]*k, a[2]+b[2]*k];
+const norm = a => { const l = Math.hypot(...a) || 1; return [a[0]/l, a[1]/l, a[2]/l]; };
+const smooth = x => { x = Math.min(1, Math.max(0, x)); return x * x * (3 - 2 * x); };
+
+const FOV = 0.70;
+function camera() {
+  const cp = Math.cos(S.pitch), f = [Math.sin(S.yaw) * cp, Math.sin(S.pitch), Math.cos(S.yaw) * cp]; // 대상 → 카메라
+  const eye = f.map(x => x * S.dist);
+  const r = [Math.cos(S.yaw), 0, -Math.sin(S.yaw)], up = cross(f, r);
+  const p1 = 1 / Math.tan(FOV / 2), p0 = p1 * canvas.height / canvas.width, n = .05, z = 60;
+  const A = z / (n - z), B = n * z / (n - z);
+  const vp = [];
+  for (let i = 0; i < 4; i++) {
+    const c = i < 3 ? [r[i], up[i], f[i]] : [-dot(r, eye), -dot(up, eye), -dot(f, eye)];
+    vp.push(p0 * c[0], p1 * c[1], A * c[2] + (i === 3 ? B : 0), -c[2]);
+  }
+  return { eye, r, up, f, p0, p1, vp };
+}
+function project(c, p) {
+  const d = add(p, c.eye, -1), z = -dot(d, c.f);
+  return [(.5 + .5 * c.p0 * dot(d, c.r) / z) * innerWidth, (.5 - .5 * c.p1 * dot(d, c.up) / z) * innerHeight, z];
+}
+function ray(c, x, y) {
+  const nx = (x / innerWidth * 2 - 1) / c.p0, ny = (1 - y / innerHeight * 2) / c.p1;
+  return norm(add(add(c.f.map(v => -v), c.r, nx), c.up, ny));
+}
+function scriptAxis(t) {
+  const k = PRESETS[S.preset].axis; let i = 0;
+  while (i < k.length - 1 && t >= k[i + 1][0]) i++;
+  const a = norm(k[i].slice(1)); if (i === k.length - 1) return a;
+  const b = norm(k[i + 1].slice(1)), s = smooth((t - k[i][0]) / (k[i + 1][0] - k[i][0]));
+  return norm(a.map((v, j) => v * (1 - s) + b[j] * s));
+}
+
+// ---- 평면에 칠할 그림 (직접 그린 흰 새). 입자는 태어난 자리의 색을 끝까지 지닌다 ----
+function paint() {
+  const N = 1024, cv = new OffscreenCanvas(N, N), g = cv.getContext('2d', { willReadFrequently: true });
+  let s = 7; const R = (a = 1, b = 0) => { s = (s * 16807) % 2147483647; return b + (a - b) * s / 2147483647; };
+  g.fillStyle = '#1a2327'; g.fillRect(0, 0, N, N);
+  for (let i = 0; i < 90; i++) { // 어두운 얼룩
+    const x = R(N), y = R(N), r = R(220, 60), q = g.createRadialGradient(x, y, 0, x, y, r);
+    q.addColorStop(0, ['#26343a66', '#0a0d0f88', '#2f414466'][i % 3]); q.addColorStop(1, '#0000');
+    g.fillStyle = q; g.fillRect(x - r, y - r, 2 * r, 2 * r);
+  }
+  for (const [x, y, r] of [[120, 250, 70], [230, 120, 45], [70, 420, 55], [900, 250, 60], [820, 90, 40]]) { // 주황 점
+    for (let i = 0; i < 260; i++) { const a = R(6.283), k = r * Math.sqrt(R()); g.fillStyle = `rgba(214,110,58,${R(.9, .2)})`; g.fillRect(x + k * Math.cos(a), y + k * Math.sin(a), 3, 3); }
+  }
+  g.lineCap = 'round';
+  const feather = (x, y, a, len, w, col, bend = 0) => {
+    g.strokeStyle = col; g.lineWidth = w; g.beginPath(); g.moveTo(x, y);
+    const c = Math.cos(a), d = Math.sin(a);
+    g.quadraticCurveTo(x + c * len * .5 - d * bend, y + d * len * .5 + c * bend, x + c * len, y + d * len); g.stroke();
+  };
+  const plume = (x, y, a, n, spread, len, cols) => { for (let i = 0; i < n; i++) { const k = R(1, -1);
+    feather(x - Math.sin(a) * k * spread, y + Math.cos(a) * k * spread, a + k * .25 + R(.1, -.1), len * R(1, .4), R(6, 1.5), cols[i % cols.length], R(30, -30)); } };
+  // 어깨와 가장자리 깃
+  plume(560, 760, 1.35, 260, 200, 260, ['#8f9aa0', '#c9cfd4', '#4a565c', '#2a3338', '#a89aa8']);
+  plume(840, 700, .9, 150, 130, 230, ['#6d797f', '#b8c0c5', '#39454a']);
+  plume(700, 20, 1.2, 130, 70, 210, ['#f2f5f5', '#8ce0cf', '#5cc7b2', '#ffffff']);
+  plume(850, 60, 1.7, 110, 60, 220, ['#e8e4ea', '#b7a9bb', '#ffffff']);
+  plume(30, 800, -.2, 150, 90, 230, ['#dfe6e8', '#90a0a6', '#ffffff']);
+  plume(110, 1000, -1.0, 90, 80, 200, ['#d98aa0', '#f0dfe4', '#7f8b90']);
+  // 머리: 바깥에서 안으로 깃을 겹친다
+  const cx = 600, cy = 500;
+  for (let L = 0; L < 8; L++) for (let i = 0; i < 190; i++) {
+    const a = R(2.5, -1.9), k = 1 - L / 9.5, r = (170 + 28 * Math.sin(a * 2)) * k;
+    feather(cx + Math.cos(a) * r, cy + Math.sin(a) * r * .92, a + .35 + R(.3, -.3), R(80, 35), R(9, 3), R() < .14 ? '#c9d2d6' : R() < .2 ? '#e8edee' : '#ffffff', R(12, -12));
+  }
+  g.fillStyle = '#fbfcfc'; g.beginPath(); g.ellipse(560, 490, 175, 135, -.1, 0, 7); g.fill();
+  plume(520, 600, 1.75, 240, 85, 240, ['#ffffff', '#f3f6f6', '#cfd8da']);
+  plume(440, 610, 1.95, 150, 42, 210, ['#7fe0cc', '#49c4ab', '#d9fff6']); // 청록 목깃
+  plume(620, 640, 1.2, 200, 90, 200, ['#ffffff', '#eef1f1', '#dccfd9']);
+  // 부리
+  const b = g.createLinearGradient(250, 0, 450, 0); b.addColorStop(0, '#e2436e'); b.addColorStop(.6, '#f77f97'); b.addColorStop(1, '#ffd0c4');
+  g.fillStyle = b; g.beginPath(); g.moveTo(455, 415); g.bezierCurveTo(370, 385, 280, 415, 250, 500); g.bezierCurveTo(238, 545, 246, 600, 262, 632);
+  g.bezierCurveTo(272, 580, 300, 556, 350, 550); g.bezierCurveTo(400, 545, 440, 545, 462, 520); g.closePath(); g.fill();
+  feather(300, 540, -.12, 150, 5, '#7c1f3c', 8);
+  g.fillStyle = '#7c1f3c'; g.beginPath(); g.ellipse(395, 455, 16, 7, -.3, 0, 7); g.fill();
+  // 눈
+  g.fillStyle = '#5b6a72'; g.beginPath(); g.ellipse(512, 494, 52, 30, .1, 0, 7); g.fill();
+  g.fillStyle = '#e8b04a'; g.beginPath(); g.arc(512, 496, 25, 0, 7); g.fill();
+  g.fillStyle = '#0b0d0e'; g.beginPath(); g.arc(510, 496, 14, 0, 7); g.fill();
+  feather(442, 462, .12, 160, 13, '#39444a', -14);
+  return g.getImageData(0, 0, N, N).data;
+}
+
+// ---- GPU ----
+let dev, ctx, fmt, ubuf, pCompute, pPoint, pBg, bufs, bindC, bindR, bindB, msaa, depth, picture;
+const uni = new Float32Array(16 + 24);
+
+function fail(why) {
+  $('msg').hidden = false; $('panel').hidden = true; $('g').style.display = 'none';
+  $('msg').innerHTML = '<b>입자를 계산할 수 없습니다</b><span></span>';
+  $('msg').lastChild.textContent = why;
+}
+async function init() {
+  if (!navigator.gpu) return fail('이 브라우저에는 WebGPU가 없거나 꺼져 있습니다.\n최신 Chrome이나 Edge로 이 파일을 열어 주세요.');
+  const ad = await navigator.gpu.requestAdapter();
+  if (!ad) return fail('WebGPU가 쓸 그래픽 장치를 찾지 못했습니다.\n브라우저 설정에서 그래픽 가속을 켜고 그래픽 드라이버를 확인해 주세요.');
+  dev = await ad.requestDevice();
+  dev.lost.then(i => { S.dead = true; fail('그래픽 장치 연결이 끊겼습니다. 새로 고침해 주세요.\n' + i.message); });
+  dev.addEventListener('uncapturederror', e => console.error(e.error.message));
+  ctx = canvas.getContext('webgpu'); fmt = navigator.gpu.getPreferredCanvasFormat();
+  ctx.configure({ device: dev, format: fmt, alphaMode: 'opaque' });
+  const m = dev.createShaderModule({ code: $('wgsl').textContent });
+  ubuf = dev.createBuffer({ size: uni.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  pCompute = dev.createComputePipeline({ layout: 'auto', compute: { module: m, entryPoint: 'simulate' } });
+  const rp = (v, f, topology, extra, a2c) => dev.createRenderPipeline({ layout: 'auto', vertex: { module: m, entryPoint: v }, fragment: { module: m, entryPoint: f, targets: [{ format: fmt }] },
+    primitive: { topology }, multisample: { count: 4, alphaToCoverageEnabled: a2c }, depthStencil: { format: 'depth24plus', ...extra } });
+  pPoint = rp('vs', 'fs', 'triangle-strip', { depthWriteEnabled: true, depthCompare: 'less' }, true);
+  pBg = rp('bgv', 'bgf', 'triangle-list', { depthWriteEnabled: false, depthCompare: 'always' }, false);
+  bindB = dev.createBindGroup({ layout: pBg.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: ubuf } }] });
+  picture = paint();
+  usePreset(0);
+  requestAnimationFrame(frame);
+}
+
+function seed() { // 평면에 고르게 뿌리고 그림 색을 싣는다
+  const n = S.count, h = new Float32Array(n * 4), hu = new Uint32Array(h.buffer);
+  const jit = 1.1 / Math.sqrt(n);
+  for (let i = 0; i < n; i++) {
+    let x = (.5 + i * .7548776662466927) % 1 + (Math.random() - .5) * jit, y = (.5 + i * .5698402909980532) % 1 + (Math.random() - .5) * jit;
+    const a = Math.min(1023, Math.max(0, x * 1024 | 0)), b = Math.min(1023, Math.max(0, y * 1024 | 0)), k = (b * 1024 + a) * 4;
+    h[i*4] = (x - .5) * 3.6; h[i*4+1] = (Math.random() - .5) * .006; h[i*4+2] = (y - .5) * 3.6;
+    hu[i*4+3] = picture[k] | picture[k+1] << 8 | picture[k+2] << 16; // 알파 0: NaN 비트열을 피한다
+  }
+  if (bufs) for (const b of bufs) b.destroy();
+  const U = GPUBufferUsage;
+  bufs = [0, 1, 2].map(() => dev.createBuffer({ size: n * 16, usage: U.STORAGE | U.COPY_DST | U.COPY_SRC }));
+  dev.queue.writeBuffer(bufs[2], 0, h);
+  const bg = (p, e) => dev.createBindGroup({ layout: p.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: ubuf } }, ...e.map(([binding, buffer]) => ({ binding, resource: { buffer } }))] });
+  bindC = bg(pCompute, [[1, bufs[0]], [2, bufs[1]], [3, bufs[2]]]);
+  bindR = bg(pPoint, [[4, bufs[0]], [5, bufs[2]]]);
+}
+function restart(t0 = 0) {
+  if (bufs?.[0].size !== S.count * 16) seed();
+  const e = dev.createCommandEncoder();
+  e.copyBufferToBuffer(bufs[2], 0, bufs[0], 0, S.count * 16); e.clearBuffer(bufs[1]);
+  dev.queue.submit([e.finish()]);
+  S.t = 0; S.clock = 0;
+  while (S.t < t0) step(1 / 60);
+}
+
+function uniforms(dt, back) {
+  const c = camera();
+  uni.set(c.vp, 0);
+  uni.set([...S.center, BASE.R, ...S.axis, BASE.flat * S.flat,
+    BASE.vortex * S.vortex, BASE.pull * S.pull, BASE.turb * S.turb, BASE.drag, dt, S.clock, BASE.freq, back,
+    ...S.w, BASE.size * S.size * Math.sqrt(300000 / S.count) ** .6, c.p0, c.p1, 1 / canvas.height, BASE.thread * smooth(S.t / 4)], 16);
+  dev.queue.writeBuffer(ubuf, 0, uni);
+  return c;
+}
+function step(dt) {
+  const len = PRESETS[S.preset].len;
+  let back = 0;
+  if (S.loop) { if (S.t >= len + BACK) S.t = 0; back = smooth((S.t - len) / 1.5); }
+  if (!S.manual) S.axis = scriptAxis(S.t);
+  uniforms(dt, back);
+  const e = dev.createCommandEncoder(), p = e.beginComputePass();
+  p.setPipeline(pCompute); p.setBindGroup(0, bindC); p.dispatchWorkgroups(Math.ceil(S.count / 256)); p.end();
+  dev.queue.submit([e.finish()]);
+  S.t += dt; S.clock += dt;
+}
+function render() {
+  const k = Math.min(devicePixelRatio, 2), w = Math.max(1, Math.round(innerWidth * k)), h = Math.max(1, Math.round(innerHeight * k));
+  if (canvas.width !== w || canvas.height !== h || !msaa) {
+    canvas.width = w; canvas.height = h; msaa?.destroy(); depth?.destroy();
+    const o = { size: [w, h], sampleCount: 4, usage: GPUTextureUsage.RENDER_ATTACHMENT };
+    msaa = dev.createTexture({ ...o, format: fmt }); depth = dev.createTexture({ ...o, format: 'depth24plus' });
+  }
+  const c = uniforms(0, 0);
+  const e = dev.createCommandEncoder(), p = e.beginRenderPass({
+    colorAttachments: [{ view: msaa.createView(), resolveTarget: ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'discard' }],
+    depthStencilAttachment: { view: depth.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' } });
+  p.setPipeline(pBg); p.setBindGroup(0, bindB); p.draw(3);
+  p.setPipeline(pPoint); p.setBindGroup(0, bindR); p.draw(4, S.count);
+  p.end(); dev.queue.submit([e.finish()]);
+  gizmo(c);
+}
+function advance(dt) { // dt: 실제 흐른 초
+  for (let i = 0; i < 3; i++) S.w[i] += ((i === S.color) - S.w[i]) * (1 - Math.exp(-dt * 5));
+  if (S.paused) return;
+  const d = dt * (S.slow ? .25 : 1), n = Math.ceil(d * 60 - .1) || 1; // 한 걸음은 1/60초 안팎
+  for (let i = 0; i < n; i++) step(d / n);
+}
+let last = 0, fT = 0, fN = 0;
+function frame(now) {
+  if (S.dead) return;
+  requestAnimationFrame(frame);
+  if (S.hold) return; // 시험용: 밖에서 직접 한 장씩 돌릴 때
+  const dt = Math.min((now - last) / 1000, .05); last = now;
+  if (dt > 0) advance(dt);
+  render();
+  fN++; if (now - fT > 500) { $('fps').textContent = Math.round(fN * 1000 / (now - fT)) + ' fps'; fT = now; fN = 0; }
+}
+
+// ---- 중심과 축 손잡이 ----
+const ARM = 1.15;
+function gizmo(c) {
+  const a = project(c, S.center), b = project(c, add(S.center, S.axis, ARM));
+  const set = (id, o) => { for (const k in o) $(id).setAttribute(k, o[k]); };
+  set('gl', { x1: a[0], y1: a[1], x2: b[0], y2: b[1] });
+  for (const id of ['gr', 'hc']) set(id, { cx: a[0], cy: a[1] });
+  for (const id of ['gt', 'ha']) set(id, { cx: b[0], cy: b[1] });
+  set('gct', { x: a[0] + 14, y: a[1] + 20 }); set('gat', { x: b[0] + 13, y: b[1] - 9 });
+}
+let idle;
+function wake() { $('g').classList.remove('idle'); clearTimeout(idle); idle = setTimeout(() => $('g').classList.add('idle'), 2500); }
+addEventListener('pointermove', wake); addEventListener('pointerdown', wake); wake();
+
+function drag(el, start, move) {
+  el.addEventListener('pointerdown', e => { if (e.button) return; el.setPointerCapture(e.pointerId); el._d = [e.clientX, e.clientY]; start?.(e); });
+  el.addEventListener('pointermove', e => { if (!el._d) return; move(e, e.clientX - el._d[0], e.clientY - el._d[1]); el._d = [e.clientX, e.clientY]; });
+  for (const k of ['pointerup', 'pointercancel']) el.addEventListener(k, () => el._d = null);
+}
+drag(canvas, null, (e, dx, dy) => { S.yaw -= dx * .005; S.pitch = Math.min(1.55, Math.max(-1.55, S.pitch + dy * .005)); });
+canvas.addEventListener('wheel', e => { e.preventDefault(); S.dist = Math.min(14, Math.max(1.2, S.dist * Math.exp(e.deltaY * .001))); }, { passive: false });
+drag($('hc'), () => S.manual = true, (e, dx, dy) => { // 화면과 나란한 면에서 중심을 옮긴다
+  const c = camera(), k = 2 * project(c, S.center)[2] / c.p1 / innerHeight;
+  S.center = add(add(S.center, c.r, dx * k), c.up, -dy * k).map(v => Math.min(2.5, Math.max(-2.5, v)));
+});
+let side = 1, missed = false; // 축 끝은 중심을 둘러싼 공 위를 구른다. 공 가장자리를 넘으면 뒤편으로 간다
+drag($('ha'), () => { S.manual = true; missed = false; const c = camera(); side = dot(S.axis, add(c.eye, S.center, -1)) >= 0 ? 1 : -1; }, e => {
+  const c = camera(), d = ray(c, e.clientX, e.clientY), o = add(c.eye, S.center, -1), b = dot(o, d), q = b * b - dot(o, o) + ARM * ARM;
+  if (q < 0) missed = true; else if (missed) { missed = false; side = -side; }
+  S.axis = norm(add(o, d, -b - side * Math.sqrt(Math.max(q, 0))));
+});
+
+// ---- 조절판 ----
+const SL = ['vortex', 'pull', 'turb', 'size'];
+function sync() {
+  for (const k of SL) { $(k).value = S[k]; $(k).nextElementSibling.textContent = (+S[k]).toFixed(2); }
+  $('count').value = S.count; $('color').value = S.color;
+  $('pause').textContent = S.paused ? '계속' : '멈춤';
+  $('pause').setAttribute('aria-pressed', S.paused); $('slow').setAttribute('aria-pressed', S.slow);
+  [...$('presets').children].forEach((b, i) => b.setAttribute('aria-pressed', i === S.preset));
+}
+function usePreset(i) {
+  const p = PRESETS[i];
+  Object.assign(S, { preset: i, vortex: p.vortex, pull: p.pull, turb: p.turb, flat: p.flat, size: 1, color: p.color, manual: false, paused: false,
+    center: [0, 0, 0], yaw: p.cam[0], pitch: p.cam[1], dist: p.cam[2] });
+  restart(p.start); sync();
+}
+PRESETS.forEach((p, i) => {
+  const b = document.createElement('button'); b.textContent = p.name; b.onclick = () => usePreset(i); $('presets').append(b);
+  $('color').add(new Option(['흰색·분홍·청록', '크림·구리', '검정·빨강'][i], i));
+});
+for (const k of SL) $(k).oninput = e => { S[k] = +e.target.value; sync(); };
+$('count').onchange = e => { S.count = +e.target.value; restart(PRESETS[S.preset].start); };
+$('color').onchange = e => S.color = +e.target.value;
+$('pause').onclick = () => { S.paused = !S.paused; sync(); };
+$('slow').onclick = () => { S.slow = !S.slow; sync(); };
+$('restart').onclick = () => { S.paused = false; restart(); sync(); };
+$('hide').onclick = () => { $('panel').hidden = true; $('show').hidden = false; $('show').focus(); };
+$('show').onclick = () => { $('panel').hidden = false; $('show').hidden = true; $('hide').focus(); };
+
+const save = (blob, ext) => {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+  a.download = `소용돌이_${new Date().toLocaleString('sv').replace(/[ :]/g, '-')}.${ext}`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+};
+$('png').onclick = () => { render(); canvas.toBlob(b => save(b, 'png')); }; // 같은 순간에 그리고 읽어야 빈 그림이 안 된다
+let rec, recT;
+$('rec').onclick = () => {
+  if (rec) return rec.stop();
+  const type = ['video/mp4;codecs=avc1.640033', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm'].find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t));
+  if (!type) { $('rec').textContent = '녹화 미지원'; return; }
+  const parts = [], t0 = performance.now(), stream = canvas.captureStream(60);
+  rec = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: 4e7 });
+  rec.ondataavailable = e => e.data.size && parts.push(e.data);
+  rec.onstop = () => { clearInterval(recT); stream.getTracks().forEach(t => t.stop()); rec = null; $('rec').textContent = '녹화'; $('rec').setAttribute('aria-pressed', false);
+    save(new Blob(parts, { type }), type.includes('mp4') ? 'mp4' : 'webm'); };
+  rec.start(500); $('rec').setAttribute('aria-pressed', true);
+  const tick = () => { const s = (performance.now() - t0) / 1000 | 0; if (s >= 20) rec?.stop(); else $('rec').textContent = `녹화 끝 ${s}초`; };
+  tick(); recT = setInterval(tick, 250);
+};
+
+init().catch(e => fail('WebGPU를 시작하지 못했습니다.\n' + e.message));
+</script>
+</body>
+</html>
