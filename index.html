@@ -59,6 +59,8 @@ input[type=range]{width:100%;accent-color:#ffb45e;margin:0}
     <label>끌어당김<input type="range" id="pull" min="0" max="3" step=".05"><output></output></label>
     <label>난류<input type="range" id="turb" min="0" max="3" step=".05"><output></output></label>
     <label>입자 크기<input type="range" id="size" min=".4" max="3" step=".05"><output></output></label>
+    <label>빛 세기<input type="range" id="light" min="0" max="2" step=".05"><output></output></label>
+    <label>번짐<input type="range" id="bloom" min="0" max="2" step=".05"><output></output></label>
     <label>입자 수<select id="count"><option value="300000">30만 (기본)</option><option value="600000">60만</option><option value="1000000">100만</option><option value="2000000">200만</option></select></label>
     <label>색<select id="color"></select></label>
   </div>
@@ -80,7 +82,10 @@ struct U {
   view: vec4f,     // proj00, proj11, 1/화면높이, 실 모으는 힘
   side: vec4f,     // 축에 수직인 기준 방향 xyz, w = 되살림 시계(바퀴)
   shape: vec4f,    // 이전 모양, 지금 모양, 섞임 0..1, 이번 걸음의 시계 증가
-  extra: vec4f,    // 되살림 세기 0..1, 오래 돌 때 원판이 줄어들지 않게 버티는 세기 0..1, 모양이 막 바뀌었는지
+  extra: vec4f,    // 되살림 세기 0..1, 오래 돌 때 원판이 줄어들지 않게 버티는 세기 0..1, 모양이 막 바뀌었는지, 블랙홀 세기 0..1
+  camR: vec4f,     // 화면 오른쪽, w = 빛 세기
+  camU: vec4f,     // 화면 위쪽, w = 번짐
+  camF: vec4f,     // 대상에서 카메라 쪽
 };
 @group(0) @binding(0) var<uniform> u: U;
 
@@ -125,7 +130,8 @@ fn polar(a: f32, d: f32, z: f32) -> vec3f { return vec3f(cos(a) * d, sin(a) * d,
 fn ribbon(u: f32, n: f32, w: f32) -> f32 { return (floor(u * n) + 0.5 + (fract(u * n) - 0.5) * w) / n * TAU; } // 띠와 띠 사이를 비운다
 const TAU = 6.2831853;
 
-// ---- 모양: 축을 z로 둔 좌표에서의 속도장. 1 은하, 2 토네이도, 3 말리는 고리, 4 쌍소용돌이, 5 끌개
+// ---- 모양: 축을 z로 둔 좌표에서의 속도장. 1 은하, 2 토네이도, 3 말리는 고리, 4 쌍소용돌이, 5 끌개, 6 블랙홀 원반
+const HOLE = 0.36; // 검은 구멍 반지름
 fn armTurn(d: f32) -> f32 { // 은하 팔이 감긴 각도 = 흐름선의 모양
   let k = min(0.54 * u.force.x / (0.16 * max(u.force.y, 0.25)), 12.0);
   return -(k * log(2.5 / (d + 0.3)) - 0.7 * (2.2 - d));
@@ -154,6 +160,7 @@ fn source(k: i32, uv: vec2f, rnd: vec3f) -> vec3f { // 입자가 다시 태어�
       let i = select(-1.0, 1.0, uv.x > 0.5); let a = ribbon(fract(uv.x * 2.0), 2.0, 0.6);
       return vec3f(twin(i), 0.0) + polar(a - 0.4 * t, 0.45 + 0.75 * uv.y, (rnd.y - 0.5) * 0.08);
     }
+    case 6: { let d = 0.5 + 1.6 * pow(uv.y, 1.25); return polar(uv.x * TAU + 2.6 * d, d, (rnd.y - 0.5) * 0.05 * d); }
     default: { // 끌개 위의 한 점 둘레에서, 세 갈래로 좌표를 돌려 가며
       let g = floor(uv.x * 3.0); let c = vec3f(-1.56, -5.11, 3.8) + (vec3f(fract(uv.x * 3.0), uv.y, rnd.y) - 0.5) * vec3f(2.0, 1.2, 0.4);
       let q = (select(select(c.zxy, c.yzx, g == 1.0), c, g == 0.0) + 2.8) / 9.0;
@@ -187,6 +194,7 @@ fn field(k: i32, p: vec3f, uv: vec2f) -> vec3f {
       let th = 0.05 + 0.12 * exp(-min(da, db) * 6.0);
       return vec3f(fa * wa + fb * (1.0 - wa), -3.0 * (p.z - clamp(p.z, -th, th)));
     }
+    case 6: { return vec3f(et * 0.62 * S / sqrt(d) - er * 0.075 * G, -2.0 * (p.z - clamp(p.z, -0.035 * d, 0.035 * d))); }
     default: { // Halvorsen 끌개
       let q = (B1 * p.x + B2 * p.y + B3 * p.z) * 9.0 - 2.8;
       let f = -1.89 * q - 4.0 * q.yzx - 4.0 * q.zxy - q.yzx * q.yzx;
@@ -231,7 +239,7 @@ fn stream(k: i32, p: vec3f, v: vec3f, uv: vec2f, n1: N3, fine: vec3f) -> vec3f {
   let c = (field(k, l + w * 0.02, uv) - w) / 0.02; // 흐름이 굽는 만큼 미리 틀어 준다. 없으면 관성 때문에 바깥으로 밀려난다
   let a = (e1 * w.x + e2 * w.y + e3 * w.z - v) * 5.0 + e1 * c.x + e2 * c.y + e3 * c.z;
   let L = length(r);
-  return a + u.force.z * (n1.curl + 0.5 * fine) * 0.7 - r / max(L, 1e-4) * max(L - 3.0, 0.0) * 6.0;
+  return a + u.force.z * (n1.curl + 0.5 * fine) * select(0.7, 0.12, k == 6) - r / max(L, 1e-4) * max(L - 3.0, 0.0) * 6.0;
 }
 
 @compute @workgroup_size(256)
@@ -264,9 +272,9 @@ fn simulate(@builtin(global_invocation_id) id: vec3u) {
   // 되살림(모양 1~5): 수명이 끝난 입자는 흐름의 근원에서 다시 시작한다
   let rnd = rand3(n, 11);
   var reborn = kB > 0 && fract(u.side.w + rnd.x) < fract(u.side.w - u.shape.w + rnd.x);
-  if (kB == 1 || kB == 4) { // 은하와 쌍소용돌이는 중심에 닿아도 삼켜져 근원으로 돌아간다. 중심에 쌓이지 않는다
+  if (kB == 1 || kB == 4 || kB == 6) { // 은하, 쌍소용돌이, 블랙홀은 중심에 닿아도 삼켜져 근원으로 돌아간다. 중심에 쌓이지 않는다
     let e1 = u.side.xyz; let r = p - u.center.xyz; let l = vec2f(dot(r, e1), dot(r, cross(u.axis.xyz, e1)));
-    reborn = reborn || select(length(l), min(length(l - twin(1.0)), length(l - twin(-1.0))), kB == 4) < 0.07;
+    reborn = reborn || select(length(l), min(length(l - twin(1.0)), length(l - twin(-1.0))), kB == 4) < select(0.07, HOLE + 0.03, kB == 6);
   }
   if (reborn) {
     let q = source(kB, uv, rnd); let e1 = u.side.xyz; let e3 = u.axis.xyz; let e2 = cross(e3, e1);
@@ -277,9 +285,59 @@ fn simulate(@builtin(global_invocation_id) id: vec3u) {
   V[n] = vec4f(v, 0.0);
 }
 
-// ---- 그리기 ----
+// ---- 빛: 입자를 격자에 뿌려 밀도를 얻고, 광원에서 각 칸까지 가려진 정도를 구한다 ----
+const G = 80; const HALF = 3.2; // 격자 칸 수와 반폭
+fn lightAt(k: i32, p: vec3f) -> vec3f { // 모양마다 광원이 있는 자리
+  let r = p - u.center.xyz; let e1 = u.side.xyz; let e3 = u.axis.xyz; let e2 = cross(e3, e1);
+  if (k == 4) {
+    let l = vec2f(dot(r, e1), dot(r, e2)); let t = twin(select(-1.0, 1.0, length(l - twin(1.0)) < length(l - twin(-1.0))));
+    return u.center.xyz + e1 * t.x + e2 * t.y;
+  }
+  if (k == 2) { let z = clamp(dot(r, e3), -1.3, 1.3); let t = funnel(z); return u.center.xyz + e1 * t.x + e2 * t.y + e3 * z; }
+  return u.center.xyz;
+}
+fn lamp(p: vec3f) -> vec3f { return mix(lightAt(i32(u.shape.x), p), lightAt(i32(u.shape.y), p), u.shape.z); }
+
+@group(0) @binding(6) var<storage, read_write> grid: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read> gridR: array<u32>;
+@group(0) @binding(8) var volW: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(9) var vol: texture_3d<f32>;
+@group(0) @binding(10) var smp: sampler;
 @group(0) @binding(4) var<storage, read> RP: array<vec4f>;
 @group(0) @binding(5) var<storage, read> RH: array<vec4f>;
+
+@compute @workgroup_size(256)
+fn splat(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= arrayLength(&RP)) { return; }
+  let q = (RP[id.x].xyz / HALF * 0.5 + 0.5) * f32(G) - 0.5;
+  if (any(q < vec3f(0)) || any(q >= vec3f(f32(G) - 1.0))) { return; }
+  let i = vec3u(q); let f = fract(q);
+  for (var k = 0u; k < 8u; k++) {
+    let o = vec3u(k & 1u, (k >> 1u) & 1u, k >> 2u); let w = mix(1.0 - f, f, vec3f(o)); let c = i + o;
+    atomicAdd(&grid[c.x + u32(G) * (c.y + u32(G) * c.z)], u32(w.x * w.y * w.z * 256.0));
+  }
+}
+@compute @workgroup_size(4, 4, 4)
+fn density(@builtin(global_invocation_id) c: vec3u) {
+  let v = f32(gridR[c.x + u32(G) * (c.y + u32(G) * c.z)]) / 256.0 * 300000.0 / f32(arrayLength(&RP));
+  textureStore(volW, c, vec4f(v / 24.0, 0, 0, 1)); // 막 한 겹이 1 안팎
+}
+@compute @workgroup_size(4, 4, 4)
+fn shadow(@builtin(global_invocation_id) c: vec3u) {
+  let p = ((vec3f(c) + 0.5) / f32(G) * 2.0 - 1.0) * HALF;
+  let cell = 2.0 * HALF / f32(G);
+  let to = lamp(p) - p; let len = length(to); let dir = to / max(len, 1e-4);
+  var tau = 0.0;
+  for (var s = 1.6 * cell; s < min(len - 0.1, 50.0 * cell); s += cell) { tau += textureSampleLevel(vol, smp, (p + dir * s) / HALF * 0.5 + 0.5, 0.0).x; }
+  // 밀도의 기울기 = 막의 면 방향. 광원을 마주 보는 정도와 위를 보는 정도를 함께 적어 둔다
+  let i = vec3i(c); let m = i32(G) - 1; var g = vec3f(0);
+  for (var a = 0; a < 3; a++) { var o = vec3i(0); o[a] = 1; g[a] = textureLoad(vol, min(i + o, vec3i(m)), 0).x - textureLoad(vol, max(i - o, vec3i(0)), 0).x; }
+  let gl = length(g); let n = -g / max(gl, 1e-4); let sure = smoothstep(0.05, 0.5, gl);
+  textureStore(volW, c, vec4f(exp(-0.3 * tau), textureLoad(vol, c, 0).x, mix(0.6, 0.15 + 0.85 * abs(dot(n, dir)), sure), mix(0.6, 0.5 + 0.5 * n.y, sure)));
+}
+
+// ---- 그리기 ----
+fn lin(c: vec3f) -> vec3f { return pow(max(c, vec3f(0)), vec3f(2.2)); }
 struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) @interpolate(flat) col: vec3f, @location(2) @interpolate(flat) px: f32 };
 
 fn ramp4(t: f32, a: vec3f, b: vec3f, c: vec3f, d: vec3f) -> vec3f {
@@ -288,7 +346,8 @@ fn ramp4(t: f32, a: vec3f, b: vec3f, c: vec3f, d: vec3f) -> vec3f {
 }
 
 @vertex
-fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) n: u32) -> VO {
+fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VO {
+  let total = arrayLength(&RP); let second = inst >= total; let n = inst % total;
   let hs = hash3(vec3i(i32(n), 7, 3));
   let rnd = vec3f(hs & vec3u(65535u)) / 65535.0;
   let P4 = RP[n];
@@ -311,10 +370,37 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) n: u32) -> VO {
   c3 = mix(c3, vec3f(1.0, 0.42, 0.34), step(0.94, rnd.y) * exp(-d * 0.7));
   let heat = min(d, mix(9.0, 2.0 - P4.w, u.extra.x)); // 중심에 가깝거나(다른 모양에서는) 빠르면 달아오른다
   c3 = mix(c3, mix(vec3f(1.0, 0.46, 0.32), vec3f(1.0, 0.95, 0.88), sqrt(rnd.x)), smoothstep(0.52, 0.34, heat + (rnd.z - 0.5) * 0.16));
-  let col = c1 * u.look.x + c2 * u.look.y + c3 * u.look.z;
+  var col = lin(c1 * u.look.x + c2 * u.look.y + c3 * u.look.z);
+
+  // 빛: 광원이 비추고(거리와 가림), 중심에 가깝거나 빠른 입자는 스스로 빛난다
+  let K = u.camR.w; let bh = u.extra.w;
+  if (K > 0.0) {
+    let ld = length(P4.xyz - lamp(P4.xyz));
+    let sh = textureSampleLevel(vol, smp, P4.xyz / HALF * 0.5 + 0.5, 0.0);
+    let tint = vec3f(0.90, 0.97, 1.0) * u.look.x + vec3f(1.0, 0.78, 0.54) * u.look.y + vec3f(1.0, 0.62, 0.46) * u.look.z;
+    let sky = vec3f(0.62, 0.68, 0.74) * u.look.x + vec3f(0.86, 0.66, 0.52) * u.look.y + vec3f(0.74, 0.70, 0.72) * u.look.z; // 광원이 닿지 않는 곳의 은은한 빛
+    let ambient = sky * (0.45 + 0.9 * sh.w) * (0.6 + 0.4 * exp(-0.35 * sh.y));
+    let grain = 0.45 + 1.1 * rnd.x * rnd.x; // 입자마다 달라서 밝은 곳에서도 결이 남는다
+    let lit = 2.8 / (1.0 + pow(ld / 0.95, 2.4)) * sh.x * sh.z * grain;
+    let hot = exp(-pow(ld / 0.42, 2.0)) + 0.35 * smoothstep(1.1, 2.4, P4.w);
+    let glow = (col * 0.85 + tint * 0.10) * (0.15 + 1.9 * rnd.x * rnd.x * rnd.x);
+    col = col * (mix(vec3f(1.0), ambient, min(K, 1.0)) + K * lit * tint) + K * hot * glow * 2.8;
+  }
 
   var o: VO;
-  let clip = u.vp * vec4f(P4.xyz, 1.0);
+  // 블랙홀 뒤쪽 입자는 렌즈 식으로 바깥으로 휘어 보인다. 두 번째로 그릴 때는 반대편에 생기는 희미한 상 (시각 효과)
+  var wp = P4.xyz;
+  if (bh > 0.0) {
+    let e = vec2f(dot(r, u.camR.xyz), dot(r, u.camU.xyz)); let b = length(e) + 1e-4; let behind = max(-dot(r, u.camF.xyz), 0.0);
+    let E2 = bh * 0.52 * behind / (behind + 0.9); let q = sqrt(b * b + 4.0 * E2);
+    let e2 = select(e / b * (b + q) * 0.5, -e / b * (q - b) * 0.5, second);
+    wp += u.camR.xyz * (e2.x - e.x) + u.camU.xyz * (e2.y - e.y);
+    // 다가오는 쪽은 밝게, 멀어지는 쪽은 어둡게
+    let side = dot(normalize(cross(r, u.axis.xyz) + 1e-4), u.camF.xyz);
+    col *= mix(1.0, pow(1.0 + 0.42 * side, 2.0) * select(1.0, 0.5, second), bh * min(K, 1.0));
+    if (second && (behind <= 0.0 || bh < 0.5)) { o.pos = vec4f(0, 0, 2, 1); return o; }
+  }
+  let clip = u.vp * vec4f(wp, 1.0);
   let corner = vec2f(f32(vi & 1u), f32(vi >> 1u)) * 2.0 - 1.0;
   var rad = u.look.w * (0.65 + 0.7 * rnd.z);
   var px = max(rad * u.view.y / clip.w / (2.0 * u.view.z), 0.55); // 화면 픽셀 반지름
@@ -345,8 +431,60 @@ fn bgf(@builtin(position) p: vec4f) -> @location(0) vec4f {
   let dark = mix(vec3f(0.20, 0.215, 0.22), vec3f(0.34, 0.42, 0.44), s);
   let blue = mix(vec3f(0.18, 0.195, 0.205), vec3f(0.28, 0.37, 0.42), s);
   let light = mix(vec3f(0.60, 0.66, 0.65), vec3f(0.74, 0.79, 0.81), s);
-  let dith = (fract(52.9829189 * fract(dot(p.xy, vec2f(0.06711056, 0.00583715)))) - 0.5) / 255.0;
-  return vec4f(dark * u.look.x + blue * u.look.y + light * u.look.z + dith, 1.0);
+  let c = lin(dark * u.look.x + blue * u.look.y + light * u.look.z);
+  let q = vec2f(x, y) - 0.5;
+  // 빛을 켜면 배경을 조금 낮춰 빛나는 곳이 살아나게 한다. 블랙홀은 더 어둡게
+  return vec4f(c * mix(1.0, (0.62 + 0.14 * u.look.z) * (1.0 - 0.5 * dot(q, q)) * mix(1.0, 0.16, u.extra.w), min(u.camR.w, 1.0)), 1.0);
+}
+
+// 블랙홀의 검은 구멍과 그 둘레의 밝은 고리
+struct HO { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
+@vertex
+fn hv(@builtin(vertex_index) vi: u32) -> HO {
+  let c = (vec2f(f32(vi & 1u), f32(vi >> 1u)) * 2.0 - 1.0) * 1.3;
+  return HO(u.vp * vec4f(u.center.xyz + (u.camR.xyz * c.x + u.camU.xyz * c.y) * HOLE * u.extra.w, 1.0), c);
+}
+@fragment
+fn hf(i: HO) -> @location(0) vec4f {
+  let l = length(i.uv); let w = fwidth(l);
+  let ring = exp(-pow((l - 1.05) / 0.028, 2.0));
+  let tint = lin(vec3f(0.95, 0.98, 1.0) * u.look.x + vec3f(1.0, 0.87, 0.68) * u.look.y + vec3f(1.0, 0.80, 0.68) * u.look.z);
+  let cover = max(1.0 - smoothstep(1.0 - w, 1.0 + w, l), min(ring, 1.0));
+  return vec4f(tint * ring * (0.9 + 2.6 * u.camR.w), cover);
+}
+</script>
+<script type="x-wgsl" id="post">
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var glow: texture_2d<f32>;
+@group(0) @binding(3) var<uniform> k: vec4f; // 번짐, 빛 켜짐
+struct O { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
+@vertex fn full(@builtin(vertex_index) i: u32) -> O { let c = vec2f(f32((i << 1u) & 2u), f32(i & 2u)); return O(vec4f(c * 2.0 - 1.0, 0.0, 1.0), vec2f(c.x, 1.0 - c.y)); }
+fn at(uv: vec2f, o: vec2f) -> vec3f { return textureSampleLevel(src, smp, uv + o / vec2f(textureDimensions(src)), 0.0).rgb; }
+fn soft(c: vec3f) -> vec4f { let m = max(c.r, max(c.g, c.b)); let e = max(m - 0.85, 0.0); let w = 1.0 / (1.0 + m); return vec4f(c * e / max(m, 1e-4) * w, w); } // 밝은 부분만, 튀는 점은 눌러서 깜빡임을 막는다
+@fragment fn bright(i: O) -> @location(0) vec4f {
+  let s = soft(at(i.uv, vec2f(-1, -1))) + soft(at(i.uv, vec2f(1, -1))) + soft(at(i.uv, vec2f(-1, 1))) + soft(at(i.uv, vec2f(1, 1)));
+  return vec4f(s.rgb / s.w, 1.0);
+}
+@fragment fn down(i: O) -> @location(0) vec4f {
+  return vec4f(at(i.uv, vec2f(0)) * 0.5 + (at(i.uv, vec2f(-1, -1)) + at(i.uv, vec2f(1, -1)) + at(i.uv, vec2f(-1, 1)) + at(i.uv, vec2f(1, 1))) * 0.125, 1.0);
+}
+@fragment fn up(i: O) -> @location(0) vec4f {
+  let a = at(i.uv, vec2f(-1, 0)) + at(i.uv, vec2f(1, 0)) + at(i.uv, vec2f(0, -1)) + at(i.uv, vec2f(0, 1));
+  let b = at(i.uv, vec2f(-1, -1)) + at(i.uv, vec2f(1, -1)) + at(i.uv, vec2f(-1, 1)) + at(i.uv, vec2f(1, 1));
+  return vec4f((at(i.uv, vec2f(0)) * 4.0 + a * 2.0 + b) / 16.0 * 0.72, 1.0); // 넓은 번짐일수록 옅게
+}
+@fragment fn final_(i: O) -> @location(0) vec4f {
+  var c = textureLoad(src, vec2u(i.pos.xy), 0).rgb;
+  if (k.x > 0.0) { let dark = smoothstep(0.0, 0.001, max(c.r, max(c.g, c.b))); c += textureSampleLevel(glow, smp, i.uv, 0.0).rgb * k.x * 0.34 * mix(0.2, 1.0, dark); } // 완전한 검정(블랙홀의 구멍)에는 번짐을 옅게 얹는다
+  if (k.y > 0.0) { // 톤 매핑: 어두운 쪽은 그대로 두고 밝은 쪽만 눌러, 색과 결을 지킨다
+    let m = max(c.r, max(c.g, c.b)); let a = 0.45;
+    let t = select(m, a + (1.0 - a) * (1.0 - exp(-(m - a) / (1.0 - a) * 0.75)), m > a);
+    c = mix(c, c / max(m, 1e-4) * t, k.y);
+    c = mix(c, vec3f(t), 0.30 * smoothstep(2.0, 9.0, m) * k.y);
+  }
+  let dith = (fract(52.9829189 * fract(dot(i.pos.xy, vec2f(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+  return vec4f(pow(clamp(c, vec3f(0), vec3f(1)), vec3f(1.0 / 2.2)) + dith, 1.0);
 }
 </script>
 
@@ -372,11 +510,12 @@ const SHAPES = [
   { name: '말리는 고리', life: 7, cam: [.45, .8, 4.6], sway: .2 },
   { name: '쌍소용돌이', life: 7, cam: [.45, .95, 5], sway: .2 },
   { name: '끌개', life: 14, cam: [.7, 1.2, 3.7], sway: .2 },
+  { name: '블랙홀', life: 13, cam: [.45, .2, 4.6], sway: .1 },
 ];
 const BASE = { vortex: 2.5, pull: 1.0, turb: 0.7, thread: 0.42, drag: 2.0, freq: 1.0, R: 1.15, flat: 1.5, size: 0.0062 };
 const BACK = 4.5; // 되감기에 쓰는 초
 
-const S = { preset: 0, shape: 0, from: 0, mix: 1, life: 0, since: 9, side: [1, 0, 0], camTo: null, vortex: 1, pull: 1, turb: 1, size: 1, count: 300000, color: 0, flat: 0,
+const S = { light: 1, bloom: 1, preset: 0, shape: 0, from: 0, mix: 1, life: 0, since: 9, side: [1, 0, 0], camTo: null, vortex: 1, pull: 1, turb: 1, size: 1, count: 300000, color: 0, flat: 0,
   t: 0, clock: 0, paused: false, slow: false, loop: true, manual: false,
   center: [0, 0, 0], axis: [0, 1, 0], yaw: .45, pitch: 1, dist: 5.4, w: [1, 0, 0] };
 
@@ -453,7 +592,9 @@ function paint() {
 
 // ---- GPU ----
 let dev, ctx, fmt, ubuf, pCompute, pPoint, pBg, bufs, bindC, bindR, bindB, msaa, depth, picture;
-const uni = new Float32Array(16 + 36);
+let pLight, pHole, bindH, pPost, grid, volD, volL, smp, bindL, hdr, chain, kbuf; // 빛
+const HDR = 'rgba16float', GRID = 80;
+const uni = new Float32Array(16 + 48);
 
 function fail(why) {
   $('msg').hidden = false; $('panel').hidden = true; $('g').style.display = 'none';
@@ -472,10 +613,21 @@ async function init() {
   const m = dev.createShaderModule({ code: $('wgsl').textContent });
   ubuf = dev.createBuffer({ size: uni.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   pCompute = dev.createComputePipeline({ layout: 'auto', compute: { module: m, entryPoint: 'simulate' } });
-  const rp = (v, f, topology, extra, a2c) => dev.createRenderPipeline({ layout: 'auto', vertex: { module: m, entryPoint: v }, fragment: { module: m, entryPoint: f, targets: [{ format: fmt }] },
+  const rp = (v, f, topology, extra, a2c, blend) => dev.createRenderPipeline({ layout: 'auto', vertex: { module: m, entryPoint: v }, fragment: { module: m, entryPoint: f, targets: [{ format: HDR, blend }] },
     primitive: { topology }, multisample: { count: 4, alphaToCoverageEnabled: a2c }, depthStencil: { format: 'depth24plus', ...extra } });
   pPoint = rp('vs', 'fs', 'triangle-strip', { depthWriteEnabled: true, depthCompare: 'less' }, true);
   pBg = rp('bgv', 'bgf', 'triangle-list', { depthWriteEnabled: false, depthCompare: 'always' }, false);
+  const one = { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' };
+  pHole = rp('hv', 'hf', 'triangle-strip', { depthWriteEnabled: true, depthCompare: 'less' }, false, { color: one, alpha: one });
+  bindH = dev.createBindGroup({ layout: pHole.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: ubuf } }] });
+  pLight = ['splat', 'density', 'shadow'].map(entryPoint => dev.createComputePipeline({ layout: 'auto', compute: { module: m, entryPoint } }));
+  grid = dev.createBuffer({ size: GRID ** 3 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  [volD, volL] = [0, 1].map(() => dev.createTexture({ size: [GRID, GRID, GRID], dimension: '3d', format: HDR, usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING }).createView());
+  smp = dev.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+  const pm = dev.createShaderModule({ code: $('post').textContent });
+  const pp = (entryPoint, format, blend) => dev.createRenderPipeline({ layout: 'auto', vertex: { module: pm, entryPoint: 'full' }, fragment: { module: pm, entryPoint, targets: [{ format, blend }] } });
+  pPost = { bright: pp('bright', HDR), down: pp('down', HDR), up: pp('up', HDR, { color: { srcFactor: 'one', dstFactor: 'one' }, alpha: {} }), final: pp('final_', fmt) };
+  kbuf = dev.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   bindB = dev.createBindGroup({ layout: pBg.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: ubuf } }] });
   picture = paint();
   usePreset(0);
@@ -500,7 +652,11 @@ function seed() { // 평면에 고르게 뿌리고 그림 색을 싣는다
   dev.queue.writeBuffer(bufs[3], 0, h); // 시작 위치: 얇은 평면
   const bg = (p, e) => dev.createBindGroup({ layout: p.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: ubuf } }, ...e.map(([binding, buffer]) => ({ binding, resource: { buffer } }))] });
   bindC = bg(pCompute, [[1, bufs[0]], [2, bufs[1]], [3, bufs[2]]]);
-  bindR = bg(pPoint, [[4, bufs[0]], [5, bufs[2]]]);
+  const tex = (binding, resource) => ({ binding, resource });
+  const bt = (p, e) => dev.createBindGroup({ layout: p.getBindGroupLayout(0), entries: e });
+  const U0 = tex(0, { buffer: ubuf }), PP = tex(4, { buffer: bufs[0] });
+  bindR = bt(pPoint, [U0, PP, tex(5, { buffer: bufs[2] }), tex(9, volL), tex(10, smp)]);
+  bindL = [bt(pLight[0], [PP, tex(6, { buffer: grid })]), bt(pLight[1], [PP, tex(7, { buffer: grid }), tex(8, volD)]), bt(pLight[2], [U0, tex(8, volL), tex(9, volD), tex(10, smp)])];
 }
 function restart(t0 = 0) {
   if (bufs?.[0].size !== S.count * 16) seed();
@@ -519,7 +675,8 @@ function uniforms(dt, back, dLife = 0) {
     BASE.vortex * S.vortex, BASE.pull * S.pull, BASE.turb * S.turb, BASE.drag, dt, S.clock, BASE.freq, back,
     ...S.w, BASE.size * S.size * Math.sqrt(300000 / S.count) ** .6, c.p0, c.p1, 1 / canvas.height, BASE.thread * smooth(S.t / 4),
     ...S.side, S.life, S.from, S.shape, smooth(S.mix), dLife,
-    (S.from ? 1 - smooth(S.mix) : 0) + (S.shape ? smooth(S.mix) : 0), smooth((S.t - 19) / 12), +(S.since < 2.5), 0], 16);
+    (S.from ? 1 - smooth(S.mix) : 0) + (S.shape ? smooth(S.mix) : 0), smooth((S.t - 19) / 12), +(S.since < 2.5), (S.from === 6 ? 1 - smooth(S.mix) : 0) + (S.shape === 6 ? smooth(S.mix) : 0),
+    ...c.r, S.light, ...c.up, S.bloom, ...c.f, 0], 16);
   dev.queue.writeBuffer(ubuf, 0, uni);
   return c;
 }
@@ -541,17 +698,38 @@ function step(dt) {
 function render() {
   const k = Math.min(devicePixelRatio, 2), w = Math.max(1, Math.round(innerWidth * k)), h = Math.max(1, Math.round(innerHeight * k));
   if (canvas.width !== w || canvas.height !== h || !msaa) {
-    canvas.width = w; canvas.height = h; msaa?.destroy(); depth?.destroy();
-    const o = { size: [w, h], sampleCount: 4, usage: GPUTextureUsage.RENDER_ATTACHMENT };
-    msaa = dev.createTexture({ ...o, format: fmt }); depth = dev.createTexture({ ...o, format: 'depth24plus' });
+    canvas.width = w; canvas.height = h; msaa?.destroy(); depth?.destroy(); hdr?.destroy(); chain?.tex.destroy();
+    const R = GPUTextureUsage.RENDER_ATTACHMENT, T = GPUTextureUsage.TEXTURE_BINDING, o = { size: [w, h], sampleCount: 4, usage: R };
+    msaa = dev.createTexture({ ...o, format: HDR }); depth = dev.createTexture({ ...o, format: 'depth24plus' });
+    hdr = dev.createTexture({ size: [w, h], format: HDR, usage: R | T });
+    // 번짐은 절반 해상도에서 시작해 6단계로 줄였다가 다시 키운다
+    const size = [Math.max(1, w >> 1), Math.max(1, h >> 1)], n = Math.min(6, 1 + Math.floor(Math.log2(Math.max(...size))));
+    const tex = dev.createTexture({ size, format: HDR, mipLevelCount: n, usage: R | T }), mips = [...Array(n)].map((_, i) => tex.createView({ baseMipLevel: i, mipLevelCount: 1 }));
+    const src = (p, v) => dev.createBindGroup({ layout: p.getBindGroupLayout(0), entries: [{ binding: 0, resource: v }, { binding: 1, resource: smp }] });
+    chain = { tex, passes: [[pPost.bright, src(pPost.bright, hdr.createView()), mips[0], 'clear']] };
+    for (let i = 1; i < n; i++) chain.passes.push([pPost.down, src(pPost.down, mips[i - 1]), mips[i], 'clear']);
+    for (let i = n - 1; i > 0; i--) chain.passes.push([pPost.up, src(pPost.up, mips[i]), mips[i - 1], 'load']);
+    chain.final = dev.createBindGroup({ layout: pPost.final.getBindGroupLayout(0), entries: [{ binding: 0, resource: hdr.createView() }, { binding: 1, resource: smp }, { binding: 2, resource: mips[0] }, { binding: 3, resource: { buffer: kbuf } }] });
   }
-  const c = uniforms(0, 0);
-  const e = dev.createCommandEncoder(), p = e.beginRenderPass({
-    colorAttachments: [{ view: msaa.createView(), resolveTarget: ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'discard' }],
+  const c = uniforms(0, 0), e = dev.createCommandEncoder();
+  dev.queue.writeBuffer(kbuf, 0, new Float32Array([S.bloom, Math.min(1, Math.max(S.light, S.bloom)), 0, 0]));
+  if (S.light) {
+    e.clearBuffer(grid); const p = e.beginComputePass();
+    [Math.ceil(S.count / 256), GRID / 4, GRID / 4].forEach((n, i) => { p.setPipeline(pLight[i]); p.setBindGroup(0, bindL[i]); p.dispatchWorkgroups(n, i ? n : 1, i ? n : 1); });
+    p.end();
+  }
+  const p = e.beginRenderPass({
+    colorAttachments: [{ view: msaa.createView(), resolveTarget: hdr.createView(), loadOp: 'clear', storeOp: 'discard' }],
     depthStencilAttachment: { view: depth.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' } });
+  const hole = S.shape === 6 || (S.from === 6 && S.mix < 1);
   p.setPipeline(pBg); p.setBindGroup(0, bindB); p.draw(3);
-  p.setPipeline(pPoint); p.setBindGroup(0, bindR); p.draw(4, S.count);
-  p.end(); dev.queue.submit([e.finish()]);
+  p.setPipeline(pPoint); p.setBindGroup(0, bindR); p.draw(4, S.count * (hole ? 2 : 1)); // 블랙홀이면 반대편 상을 한 번 더
+  if (hole) { p.setPipeline(pHole); p.setBindGroup(0, bindH); p.draw(4); }
+  p.end();
+  const full = (pipe, bind, view, loadOp) => { const q = e.beginRenderPass({ colorAttachments: [{ view, loadOp, storeOp: 'store' }] }); q.setPipeline(pipe); q.setBindGroup(0, bind); q.draw(3); q.end(); };
+  if (S.bloom) for (const x of chain.passes) full(...x);
+  full(pPost.final, chain.final, ctx.getCurrentTexture().createView(), 'clear');
+  dev.queue.submit([e.finish()]);
   gizmo(c);
 }
 function advance(dt) { // dt: 실제 흐른 초
@@ -609,7 +787,7 @@ drag($('hc'), 0, null, (dx, dy) => { // 화면과 나란한 면에서 중심을 
 });
 
 // ---- 조절판 ----
-const SL = ['vortex', 'pull', 'turb', 'size'];
+const SL = ['vortex', 'pull', 'turb', 'size', 'light', 'bloom'];
 function sync() {
   for (const k of SL) { $(k).value = S[k]; $(k).nextElementSibling.textContent = (+S[k]).toFixed(2); }
   $('count').value = S.count; $('color').value = S.color;
@@ -626,7 +804,7 @@ function setShape(i) { // 입자는 그대로 두고 흐름만 갈아탄다
 }
 function usePreset(i) {
   const p = PRESETS[i];
-  Object.assign(S, { preset: i, shape: 0, from: 0, camTo: null, vortex: p.vortex, pull: p.pull, turb: p.turb, flat: p.flat, size: 1, color: p.color, manual: false, paused: false,
+  Object.assign(S, { preset: i, shape: 0, from: 0, camTo: null, vortex: p.vortex, pull: p.pull, turb: p.turb, flat: p.flat, size: 1, light: 1, bloom: 1, color: p.color, manual: false, paused: false,
     center: [0, 0, 0], yaw: p.cam[0], pitch: p.cam[1], dist: p.cam[2] });
   restart(p.start); sync();
 }
